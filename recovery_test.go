@@ -1,0 +1,208 @@
+package emberkv
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMalformedTailIsNotRepaired(t *testing.T) {
+	record, err := encodeRecord(opSet, []byte("key"), []byte("value"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name   string
+		length int
+		mutate func([]byte)
+	}{
+		{"bad-magic-short", 3, func(p []byte) { copy(p, "BAD") }},
+		{"bad-magic-incomplete-v2-header", 20, func(p []byte) { p[0] = 'X' }},
+		{"unsupported-version-short", 5, func(p []byte) { p[4] = 99 }},
+		{"invalid-op-short", 6, func(p []byte) { p[5] = 99 }},
+		{"reserved-byte-short", 7, func(p []byte) { p[6] = 1 }},
+		{"empty-key-short", 12, func(p []byte) { binary.LittleEndian.PutUint32(p[8:12], 0) }},
+		{"oversized-key-short", 12, func(p []byte) { binary.LittleEndian.PutUint32(p[8:12], maxKeyBytes+1) }},
+		{"oversized-sum-short", 16, func(p []byte) { binary.LittleEndian.PutUint32(p[8:12], maxEntryBytes) }},
+		{"delete-with-value-short", 16, func(p []byte) { p[5] = opDelete }},
+		{"unsupported-version-complete", len(record), func(p []byte) { p[4] = 99 }},
+		{"header-checksum", len(record), func(p []byte) { p[20] ^= 1 }},
+		{"payload-checksum", len(record), func(p []byte) { p[len(p)-1] ^= 1 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			db := openTestDB(t, dir)
+			setTestValue(t, db, "original", "value")
+			closeTestDB(t, db)
+			path := filepath.Join(dir, "emberkv.log")
+			original, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tail := bytes.Clone(record[:tc.length])
+			tc.mutate(tail)
+			data := append(bytes.Clone(original), tail...)
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			broken, err := Open(dir)
+			if broken != nil {
+				broken.Close()
+			}
+			if !errors.Is(err, ErrInvalidRecord) || !strings.Contains(err.Error(), fmt.Sprintf("offset %d:", len(original))) {
+				t.Fatalf("Open() = %v; want corruption at offset %d", err, len(original))
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(data, after) {
+				t.Fatalf("corrupt log changed: %v", err)
+			}
+			if err := os.WriteFile(path, original, 0600); err != nil {
+				t.Fatal(err)
+			}
+			assertValue(t, openTestDB(t, dir), "original", "value", true)
+		})
+	}
+}
+
+func TestCleanEOFDoesNotModifyLog(t *testing.T) {
+	for _, populated := range []bool{false, true} {
+		t.Run(fmt.Sprint(populated), func(t *testing.T) {
+			dir := t.TempDir()
+			db := openTestDB(t, dir)
+			if populated {
+				setTestValue(t, db, "original", "value")
+			}
+			closeTestDB(t, db)
+			path := filepath.Join(dir, "emberkv.log")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db = openTestDB(t, dir)
+			after, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(before, after) {
+				t.Fatalf("clean log changed: %v", err)
+			}
+			setTestValue(t, db, "new", "value")
+			closeTestDB(t, db)
+			db = openTestDB(t, dir)
+			assertValue(t, db, "new", "value", true)
+			if populated {
+				assertValue(t, db, "original", "value", true)
+			}
+		})
+	}
+}
+
+func TestOpenFailuresReleaseLogAndLock(t *testing.T) {
+	for _, stage := range []string{"open-log", "truncate-tail", "sync-repair", "sync-open", "sync-directory"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := t.TempDir()
+			record, err := encodeRecord(opSet, []byte("original"), []byte("value"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if stage == "truncate-tail" || stage == "sync-repair" {
+				record = append(record, []byte("EMB")...)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "emberkv.log"), record, 0600); err != nil {
+				t.Fatal(err)
+			}
+			fs := defaultFileOps()
+			normalOpen := fs.openFile
+			opened, closed := 0, 0
+			fs.openFile = func(path string, flags int, mode os.FileMode) (logFile, error) {
+				if stage == "open-log" {
+					return nil, errInjected
+				}
+				f, err := normalOpen(path, flags, mode)
+				if err != nil {
+					return nil, err
+				}
+				opened++
+				wrapped := &failingFile{logFile: f, close: func() error { closed++; return f.Close() }}
+				if stage == "truncate-tail" {
+					wrapped.truncate = func(int64) error { return errInjected }
+				}
+				if stage == "sync-repair" || stage == "sync-open" {
+					wrapped.sync = func() error { return errInjected }
+				}
+				return wrapped, nil
+			}
+			if stage == "sync-directory" {
+				fs.syncDir = func(string) error { return errInjected }
+			}
+			db, err := openWithFileOps(dir, fs)
+			if db != nil {
+				db.Close()
+				t.Fatal("failed Open returned a usable handle")
+			}
+			if !errors.Is(err, errInjected) {
+				t.Fatalf("Open = %v", err)
+			}
+			if opened != closed {
+				t.Fatalf("opened %d log handles, closed %d", opened, closed)
+			}
+			assertValue(t, openTestDB(t, dir), "original", "value", true)
+		})
+	}
+}
+
+func TestUnavailableHandleErrorsTakePrecedence(t *testing.T) {
+	dir := t.TempDir()
+	closed := openTestDB(t, dir)
+	closeTestDB(t, closed)
+	failed := openTestDB(t, dir)
+	failed.log = &failingFile{logFile: failed.log, sync: func() error { return errInjected }}
+	if err := failed.Set([]byte("key"), []byte("value")); !errors.Is(err, ErrNeedsRecovery) {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		db   *DB
+		want error
+	}{
+		{"nil", nil, ErrClosed}, {"zero", &DB{}, ErrClosed}, {"closed", closed, ErrClosed}, {"failed", failed, ErrNeedsRecovery},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, getErr := tc.db.Get(nil)
+			for name, err := range map[string]error{
+				"set": tc.db.Set(nil, nil), "delete": tc.db.Delete(nil), "get": getErr, "compact": tc.db.Compact(),
+			} {
+				if !errors.Is(err, tc.want) {
+					t.Errorf("%s = %v, want %v", name, err, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestOpenRejectsUninspectableBackup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "emberkv.log")
+	backup := path + ".bak"
+	// A symlink loop makes Stat fail independently of user permission settings.
+	if err := os.Symlink(backup, backup); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(dir)
+	if db != nil {
+		db.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "inspect backup") {
+		t.Fatalf("Open = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("created active log despite backup error: %v", err)
+	}
+	if err := os.Remove(backup); err != nil {
+		t.Fatal(err)
+	}
+	openTestDB(t, dir)
+}

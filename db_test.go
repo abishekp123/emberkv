@@ -87,7 +87,7 @@ func TestRecoveryFromTruncatedLog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open logfile: %v", err)
 	}
-	if _, err := f.Write([]byte{0xFF, 0xFF, 0xFF}); err != nil {
+	if _, err := f.Write([]byte("EMB")); err != nil {
 		t.Fatalf("short write: %v", err)
 	}
 	if err := f.Close(); err != nil {
@@ -217,41 +217,6 @@ func TestRandomizedReferenceModel(t *testing.T) {
 				t.Fatalf("step %d key %q: got (%q,%v,%v), want (%q,%v)", i, key, got, ok, err, want, exists)
 			}
 		}
-	}
-}
-
-func TestRecoveryFromShortGarbageTail(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "db")
-	db, err := Open(dir)
-	if err != nil {
-		t.Fatalf("Open() error = %v", err)
-	}
-	if err := db.Set([]byte("good"), []byte("still good")); err != nil {
-		t.Fatalf("Set(good): %v", err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-
-	path := filepath.Join(dir, "emberkv.log")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		t.Fatalf("Open logfile: %v", err)
-	}
-	if _, err := f.Write([]byte("BAD")); err != nil {
-		t.Fatalf("Write corruption: %v", err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatalf("Close corrupt log: %v", err)
-	}
-
-	db, err = Open(dir)
-	if err != nil {
-		t.Fatalf("Open(reopen) error = %v", err)
-	}
-	defer db.Close()
-	if v, ok, err := db.Get([]byte("good")); err != nil || !ok || string(v) != "still good" {
-		t.Fatalf("Get(good) after corruption = (%q, %v, %v), want (still good, true, nil)", v, ok, err)
 	}
 }
 

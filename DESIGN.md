@@ -32,7 +32,7 @@ A database directory has one open owner, enforced by a nonblocking OS file lock.
 
 A successful Set or Delete has appended its complete record and synced the log. Open also syncs the log and database directory, including after restoring a backup. Newly created directory entries are synced in their parents.
 
-If an append is partial, a write fails, or a record sync fails, the DB enters a failed state. Reads, writes, and compaction then return an error matching `ErrNeedsRecovery`. Close releases all handles and the process lock, including when closing a log reports an error. The caller must close and reopen before continuing.
+If an append is partial, a write fails, or a record sync fails, the DB enters a failed state. Reads, writes, and compaction then return an error matching `ErrNeedsRecovery`. Close releases all handles and the process lock, including when closing a log reports an error. The caller must close and reopen before continuing. Use `errors.Is(err, emberkv.ErrNeedsRecovery)` to recognize this state; the returned error also wraps the underlying write or sync failure. Handle-state errors take precedence over invalid input errors, so the failed handle consistently reports its state. Nil, zero-value, and closed handles report `ErrClosed`.
 
 A failed write has an uncertain outcome: a complete record may be recovered even if its sync returned an error. Applications must reconcile that outcome after reopen. The API does not promise rollback of failed writes.
 
@@ -40,7 +40,7 @@ These guarantees assume a local Linux/macOS filesystem and storage stack honorin
 
 ## Recovery
 
-Open scans records and tracks the end of the last valid record. EOF on a record boundary is clean. An incomplete final header or payload is truncated to the last valid boundary and synced before Open succeeds. New writes therefore cannot become hidden behind a trailing fragment.
+Open scans records and tracks the end of the last valid record. EOF on a record boundary is clean. An incomplete final header is recoverable only if every available field is consistent with a supported record: a visible bad magic prefix, unsupported version, invalid operation, reserved byte, or invalid complete length field is corruption even when later header bytes are missing. A consistent incomplete header or an incomplete payload following a validated header is truncated to the last valid boundary and synced before Open succeeds. New writes therefore cannot become hidden behind a trailing fragment.
 
 A complete invalid header or a checksum mismatch returns an error matching `ErrInvalidRecord`, with the record offset. Open releases its handles and leaves the corrupt log unchanged. There is no automatic salvage or repair API for complete corruption; restore from a trusted backup or investigate a copy of the log separately. Recovery does not skip invalid records to find later data.
 
@@ -54,7 +54,7 @@ Under the DB mutex, compaction writes the live index in sorted key order to `emb
 4. Closes the old log handle and reopens the new active log for append.
 5. Removes the backup and syncs the directory again.
 
-Before the first rename, a failure leaves the active log usable. From the first rename attempt onward, any failure marks the DB as needing recovery; it cannot acknowledge writes through a stale backup handle. On reopen, a missing active log is restored from `.bak`. If an active log exists, it is validated normally; a corrupt active log is not silently replaced by a potentially stale backup. Abandoned temporary files are never replayed.
+Before the first rename, a failure leaves the active log usable. From the first rename attempt onward, any failure marks the DB as needing recovery; it cannot acknowledge writes through a stale backup handle. On reopen, a missing active log is restored from `.bak`. An error inspecting either file aborts Open rather than assuming the database is empty. If an active log exists, it is validated normally; a corrupt active log is not silently replaced by a potentially stale backup. Abandoned temporary files are never replayed.
 
 The rename sequence has multiple steps, not a single atomic transaction. File and directory syncs, backup recovery, and refusal to continue after uncertain errors define the protocol.
 

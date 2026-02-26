@@ -80,7 +80,7 @@ The test suite checks the following behaviors:
 - missing keys and empty values are distinguished properly
 - invalid or oversized keys and values are rejected before allocation
 - reopen and index rebuild preserve the last valid state
-- final truncated records are ignored without losing the previous valid database state
+- valid incomplete tails are truncated and synced; malformed short headers are rejected
 - complete header corruption and checksum failures reject Open without modifying the log
 - writes after incomplete-tail recovery survive another reopen
 - failed appends and uncertain compaction failures block operations until close/reopen
@@ -113,7 +113,7 @@ if ok {
 
 New writes use version 2, which protects header metadata as well as payloads. Existing version 1 logs remain readable; Compact upgrades live records. Do not use an older emberkv binary after writing version 2 records. Legacy records retain their original payload-only checksum protection until rewritten.
 
-After a partial write, failed sync, or uncertain compaction error, operations return an error matching `ErrNeedsRecovery`. Close and reopen before continuing. A failed mutation may still appear after recovery, so reconcile its outcome before retrying. Complete corruption returns `ErrInvalidRecord`; preserve the log and restore from a trusted backup rather than appending past it.
+After a partial write, failed sync, or uncertain compaction error, operations return an error matching `ErrNeedsRecovery` (check with `errors.Is(err, emberkv.ErrNeedsRecovery)`). Close and reopen before continuing. A failed mutation may still appear after recovery, so reconcile its outcome before retrying. Complete corruption returns `ErrInvalidRecord`; preserve the log and restore from a trusted backup rather than appending past it.
 
 ## Limitations
 
@@ -128,7 +128,7 @@ After a partial write, failed sync, or uncertain compaction error, operations re
 ## Interview questions
 
 1. Why is the design append-only instead of in-place updates?
-   - The append-only log keeps crash recovery simple: the last valid state is reconstructed by replaying valid records from the beginning, and we never have to repair a damaged file in place.
+   - The append-only log keeps crash recovery simple: the last valid state is reconstructed by replaying valid records from the beginning, and recovery only needs to remove an incomplete trailing record; complete corruption is reported.
 
 2. How do you prevent stale values from reappearing after compaction?
    - Compaction rebuilds a fresh log from the current in-memory index and never replays tombstoned or deleted entries. The active log is replaced via a synced backup-first rename sequence. An error after the swap begins blocks further operations until close/reopen.
@@ -150,4 +150,4 @@ After a partial write, failed sync, or uncertain compaction error, operations re
 - CI: Linux/macOS jobs on `main` and `master` check formatting, vet, tests, race detection, fuzzing, and benchmark execution
 - remote: `origin` is configured; publication and remote CI status must be checked separately
 
-Commit timestamps were reconstructed to a February 2026 timeline; they do not represent the actual implementation dates.
+The original staged commits through `94c8b65` used reconstructed February 2026 timestamps. Later commits keep their actual creation dates; existing history has not been rewritten.

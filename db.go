@@ -79,6 +79,11 @@ type DB struct {
 // Open creates or reopens a database rooted at directory. It repairs incomplete
 // trailing records and rejects complete corruption with ErrInvalidRecord.
 func Open(directory string) (*DB, error) {
+	return openWithFileOps(directory, defaultFileOps())
+}
+
+// The private entry point lets tests exercise Open's cleanup on filesystem errors.
+func openWithFileOps(directory string, fs fileOps) (*DB, error) {
 	if directory == "" {
 		return nil, errors.New("emberkv: directory is required")
 	}
@@ -97,17 +102,24 @@ func Open(directory string) (*DB, error) {
 	}
 
 	logPath := filepath.Join(directory, "emberkv.log")
-	if _, statErr := os.Stat(logPath); os.IsNotExist(statErr) {
+	if _, statErr := os.Stat(logPath); statErr != nil {
+		if !os.IsNotExist(statErr) {
+			lockFile.Close()
+			return nil, fmt.Errorf("inspect active log: %w", statErr)
+		}
 		backupPath := logPath + ".bak"
 		if _, backupErr := os.Stat(backupPath); backupErr == nil {
 			if err := os.Rename(backupPath, logPath); err != nil {
 				lockFile.Close()
 				return nil, fmt.Errorf("restore backup: %w", err)
 			}
+		} else if !os.IsNotExist(backupErr) {
+			lockFile.Close()
+			return nil, fmt.Errorf("inspect backup: %w", backupErr)
 		}
 	}
 
-	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	logFile, err := fs.openFile(logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		lockFile.Close()
 		return nil, fmt.Errorf("open log: %w", err)
@@ -119,7 +131,7 @@ func Open(directory string) (*DB, error) {
 		log:      logFile,
 		lockFile: lockFile,
 		index:    make(map[string][]byte),
-		fs:       defaultFileOps(),
+		fs:       fs,
 	}
 	if err := db.rebuildIndex(); err != nil {
 		_ = db.Close()
@@ -143,9 +155,6 @@ func Open(directory string) (*DB, error) {
 func (db *DB) Set(key, value []byte) error {
 	if db == nil {
 		return ErrClosed
-	}
-	if err := validateKeyValue(key, value); err != nil {
-		return err
 	}
 	return db.writeRecord(opSet, key, value)
 }
@@ -174,9 +183,6 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 func (db *DB) Delete(key []byte) error {
 	if db == nil {
 		return ErrClosed
-	}
-	if err := validateKey(key); err != nil {
-		return err
 	}
 	return db.writeRecord(opDelete, key, nil)
 }
@@ -301,7 +307,13 @@ func (db *DB) stateError() error {
 	if db.closed {
 		return ErrClosed
 	}
-	return db.fault
+	if db.fault != nil {
+		return db.fault
+	}
+	if db.log == nil {
+		return ErrClosed
+	}
+	return nil
 }
 
 func (db *DB) fail(err error) error {
@@ -314,9 +326,6 @@ func (db *DB) writeRecord(op byte, key, value []byte) error {
 	defer db.mu.Unlock()
 	if err := db.stateError(); err != nil {
 		return err
-	}
-	if db.log == nil {
-		return ErrClosed
 	}
 
 	record, err := encodeRecord(op, key, value)
@@ -384,15 +393,56 @@ func recordChecksum(header, payload []byte) uint32 {
 	return crc32.Update(crc32.ChecksumIEEE(header[:16]), crc32.IEEETable, payload)
 }
 
+// validateHeaderPrefix rejects corruption already visible in an incomplete
+// header. Missing bytes alone are recoverable; impossible field values are not.
+func validateHeaderPrefix(header []byte) error {
+	prefix := min(len(header), len(magicBytes))
+	if string(header[:prefix]) != magicBytes[:prefix] {
+		return fmt.Errorf("%w: bad magic", ErrInvalidRecord)
+	}
+	if len(header) >= 5 && header[4] != versionByte && header[4] != legacyVersion {
+		return fmt.Errorf("%w: unsupported version %d", ErrInvalidRecord, header[4])
+	}
+	if len(header) >= 6 && header[5] != opSet && header[5] != opDelete {
+		return fmt.Errorf("%w: unsupported operation %d", ErrInvalidRecord, header[5])
+	}
+	for i := 6; i < min(len(header), 8); i++ {
+		if header[i] != 0 {
+			return fmt.Errorf("%w: nonzero reserved bytes", ErrInvalidRecord)
+		}
+	}
+	if len(header) < 12 {
+		return nil
+	}
+	keyLen := binary.LittleEndian.Uint32(header[8:12])
+	if keyLen == 0 {
+		return ErrInvalidKey
+	}
+	if keyLen > maxKeyBytes {
+		return ErrKeyTooLarge
+	}
+	if len(header) < 16 {
+		return nil
+	}
+	valueLen := binary.LittleEndian.Uint32(header[12:16])
+	if valueLen > maxValueBytes {
+		return ErrValueTooLarge
+	}
+	if uint64(keyLen)+uint64(valueLen) > maxEntryBytes {
+		return ErrEntryTooLarge
+	}
+	if header[5] == opDelete && valueLen != 0 {
+		return fmt.Errorf("%w: delete record with value", ErrInvalidRecord)
+	}
+	return nil
+}
+
 func parseHeader(header []byte) (byte, uint32, uint32, uint32, error) {
 	if len(header) != legacyHeaderSize && len(header) != headerSize {
 		return 0, 0, 0, 0, fmt.Errorf("%w: short header", ErrInvalidRecord)
 	}
-	if string(header[:4]) != magicBytes {
-		return 0, 0, 0, 0, fmt.Errorf("%w: bad magic", ErrInvalidRecord)
-	}
-	if header[4] != versionByte && header[4] != legacyVersion {
-		return 0, 0, 0, 0, fmt.Errorf("%w: unsupported version %d", ErrInvalidRecord, header[4])
+	if err := validateHeaderPrefix(header); err != nil {
+		return 0, 0, 0, 0, err
 	}
 	if header[4] == versionByte {
 		if len(header) != headerSize || crc32.ChecksumIEEE(header[:20]) != binary.LittleEndian.Uint32(header[20:24]) {
@@ -401,40 +451,13 @@ func parseHeader(header []byte) (byte, uint32, uint32, uint32, error) {
 	} else if len(header) != legacyHeaderSize {
 		return 0, 0, 0, 0, fmt.Errorf("%w: legacy header size", ErrInvalidRecord)
 	}
-	if header[6] != 0 || header[7] != 0 {
-		return 0, 0, 0, 0, fmt.Errorf("%w: nonzero reserved bytes", ErrInvalidRecord)
-	}
-	op := header[5]
-	if op != opSet && op != opDelete {
-		return 0, 0, 0, 0, fmt.Errorf("%w: unsupported operation %d", ErrInvalidRecord, op)
-	}
-	keyLen := binary.LittleEndian.Uint32(header[8:12])
-	valueLen := binary.LittleEndian.Uint32(header[12:16])
-	if keyLen == 0 {
-		return 0, 0, 0, 0, ErrInvalidKey
-	}
-	if keyLen > maxKeyBytes {
-		return 0, 0, 0, 0, ErrKeyTooLarge
-	}
-	if valueLen > maxValueBytes {
-		return 0, 0, 0, 0, ErrValueTooLarge
-	}
-	if uint64(keyLen)+uint64(valueLen) > maxEntryBytes {
-		return 0, 0, 0, 0, ErrEntryTooLarge
-	}
-	if op == opDelete && valueLen != 0 {
-		return 0, 0, 0, 0, fmt.Errorf("%w: delete record with value", ErrInvalidRecord)
-	}
-	checksum := binary.LittleEndian.Uint32(header[16:20])
-	return op, keyLen, valueLen, checksum, nil
+	return header[5], binary.LittleEndian.Uint32(header[8:12]),
+		binary.LittleEndian.Uint32(header[12:16]), binary.LittleEndian.Uint32(header[16:20]), nil
 }
 
 func (db *DB) rebuildIndex() error {
 	file, err := os.Open(db.logPath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return fmt.Errorf("open log for recovery: %w", err)
 	}
 	defer file.Close()
@@ -443,7 +466,11 @@ func (db *DB) rebuildIndex() error {
 	var validEnd int64
 	for {
 		var header [headerSize]byte
-		if _, err := io.ReadFull(file, header[:legacyHeaderSize]); err != nil {
+		n, readErr := io.ReadFull(file, header[:legacyHeaderSize])
+		if err := validateHeaderPrefix(header[:n]); err != nil {
+			return fmt.Errorf("%w at offset %d: %w", ErrInvalidRecord, validEnd, err)
+		}
+		if err := readErr; err != nil {
 			if err == io.EOF {
 				return nil
 			}

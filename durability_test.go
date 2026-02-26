@@ -88,6 +88,7 @@ func TestWriteAfterEveryTruncatedRecordBoundary(t *testing.T) {
 				closeTestDB(t, db)
 				db = openTestDB(t, dir)
 				assertValue(t, db, "new", "durable", true)
+				assertValue(t, db, "tail", "original", true)
 				assertValue(t, db, "keep", "", false)
 			})
 		}
@@ -376,39 +377,77 @@ func TestCompactionFailureStages(t *testing.T) {
 }
 
 func TestAppendFailuresRequireRecovery(t *testing.T) {
-	for _, stage := range []string{"partial-write", "short-write", "sync"} {
-		t.Run(stage, func(t *testing.T) {
-			dir := t.TempDir()
-			db := openTestDB(t, dir)
-			setTestValue(t, db, "keep", "value")
-			f := db.log
-			wrapper := &failingFile{logFile: f}
-			if stage == "sync" {
-				wrapper.sync = func() error { return errInjected }
-			} else {
-				wrapper.write = func(p []byte) (int, error) {
-					n, err := f.Write(p[:len(p)-1])
-					if stage == "partial-write" {
-						err = errInjected
+	for _, operation := range []string{"insert", "overwrite", "delete"} {
+		for _, stage := range []string{"write-error", "partial-write", "short-write", "full-write-error", "sync"} {
+			t.Run(operation+"/"+stage, func(t *testing.T) {
+				dir := t.TempDir()
+				db := openTestDB(t, dir)
+				setTestValue(t, db, "keep", "original")
+				f := db.log
+				wrapper := &failingFile{logFile: f}
+				if stage == "sync" {
+					wrapper.sync = func() error { return errInjected }
+				} else {
+					wrapper.write = func(p []byte) (int, error) {
+						if stage == "write-error" {
+							return 0, errInjected
+						}
+						end := len(p) - 1
+						if stage == "full-write-error" {
+							end = len(p)
+						}
+						n, err := f.Write(p[:end])
+						if err == nil && stage != "short-write" {
+							err = errInjected
+						}
+						return n, err
 					}
-					return n, err
 				}
-			}
-			db.log = wrapper
-			if err := db.Set([]byte("uncertain"), []byte("value")); !errors.Is(err, ErrNeedsRecovery) {
-				t.Fatalf("Set() = %v", err)
-			}
-			assertNeedsRecovery(t, db)
-			closeTestDB(t, db)
-			db = openTestDB(t, dir)
-			assertValue(t, db, "keep", "value", true)
-			if stage != "sync" {
-				assertValue(t, db, "uncertain", "", false)
-			}
-			setTestValue(t, db, "after", "value")
-			closeTestDB(t, db)
-			assertValue(t, openTestDB(t, dir), "after", "value", true)
-		})
+				db.log = wrapper
+				var err error
+				switch operation {
+				case "insert":
+					err = db.Set([]byte("new"), []byte("value"))
+				case "overwrite":
+					err = db.Set([]byte("keep"), []byte("changed"))
+				case "delete":
+					err = db.Delete([]byte("keep"))
+				}
+				cause := errInjected
+				if stage == "short-write" {
+					cause = io.ErrShortWrite
+				}
+				if !errors.Is(err, ErrNeedsRecovery) || !errors.Is(err, cause) {
+					t.Fatalf("mutation = %v, want recovery error wrapping %v", err, cause)
+				}
+				// The map must stay at the last acknowledged state, even though
+				// the public API refuses reads until recovery.
+				if len(db.index) != 1 || string(db.index["keep"]) != "original" {
+					t.Fatalf("failed mutation changed index: %v", db.index)
+				}
+				assertNeedsRecovery(t, db)
+				closeTestDB(t, db)
+				db = openTestDB(t, dir)
+				complete := stage == "sync" || stage == "full-write-error"
+				want := "original"
+				if complete && operation == "overwrite" {
+					want = "changed"
+				}
+				if complete && operation == "delete" {
+					assertValue(t, db, "keep", "", false)
+				} else {
+					assertValue(t, db, "keep", want, true)
+				}
+				if complete && operation == "insert" {
+					assertValue(t, db, "new", "value", true)
+				} else {
+					assertValue(t, db, "new", "", false)
+				}
+				setTestValue(t, db, "after", "value")
+				closeTestDB(t, db)
+				assertValue(t, openTestDB(t, dir), "after", "value", true)
+			})
+		}
 	}
 }
 
@@ -417,7 +456,7 @@ func TestRecoveryRepairFailures(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			dir := t.TempDir()
 			db := openTestDB(t, dir)
-			if _, err := db.log.Write([]byte("partial")); err != nil {
+			if _, err := db.log.Write([]byte("EMB")); err != nil {
 				t.Fatal(err)
 			}
 			f := &failingFile{logFile: db.log}
