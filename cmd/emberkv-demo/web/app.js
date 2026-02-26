@@ -97,7 +97,8 @@ $('compact').addEventListener('click', () => action(async () => {
   $('compact').textContent = 'Compacting…';
   try {
     const result = await api('/api/compact', {method: 'POST'});
-    $('compact-result').textContent = 'Log: ' + byteCount(result.before.log_bytes) + ' → ' + byteCount(result.after.log_bytes) + '. ' + byteCount(result.before.log_bytes - result.after.log_bytes) + ' reclaimed.';
+    const change = result.before.log_bytes - result.after.log_bytes;
+    $('compact-result').textContent = 'Log: ' + byteCount(result.before.log_bytes) + ' → ' + byteCount(result.after.log_bytes) + '. ' + (change >= 0 ? byteCount(change) + ' reclaimed.' : 'Grew by ' + byteCount(-change) + '.');
     await refresh(); notice('Compaction complete. Your current products are preserved.');
   } finally { $('compact').textContent = 'Compact storage'; }
 }));

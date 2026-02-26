@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -243,4 +244,70 @@ func TestServerStartupAndShutdownReleaseDatabase(t *testing.T) {
 		t.Fatal(err)
 	}
 	db.Close()
+}
+
+// Use actual HTTP connections as well as the focused handler tests above.
+func TestLiveHTTPRestart(t *testing.T) {
+	dir := t.TempDir()
+	db, h := testBackend(t, dir)
+	server := httptest.NewServer(h)
+	defer func() { server.Close() }()
+	call := func(method, path, body string, status int) []byte {
+		t.Helper()
+		r, err := http.NewRequest(method, server.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		response, err := server.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		data, err := io.ReadAll(response.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if response.StatusCode != status {
+			t.Fatalf("%s %s: %d %s", method, path, response.StatusCode, data)
+		}
+		return data
+	}
+	body := `{"name":"Live HTTP notebook","description":"Verified through a real connection","price_cents":2400}`
+	var p product
+	if err := json.Unmarshal(call("POST", "/api/products", body, 201), &p); err != nil {
+		t.Fatal(err)
+	}
+	call("PUT", "/api/products/"+p.ID, strings.Replace(body, "2400", "1800", 1), 200)
+	var removed product
+	if err := json.Unmarshal(call("POST", "/api/products", body, 201), &removed); err != nil {
+		t.Fatal(err)
+	}
+	call("DELETE", "/api/products/"+removed.ID, "", 204)
+	call("GET", "/api/products?limit=1", "", 200)
+	var compacted struct{ Before, After emberkv.Statistics }
+	if err := json.Unmarshal(call("POST", "/api/compact", "", 200), &compacted); err != nil {
+		t.Fatal(err)
+	}
+	if compacted.After.LogBytes >= compacted.Before.LogBytes {
+		t.Fatal("live compaction did not shrink log")
+	}
+	server.Close()
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, h = testBackend(t, dir)
+	server = httptest.NewServer(h)
+	var got product
+	if err := json.Unmarshal(call("GET", "/api/products/"+p.ID, "", 200), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.PriceCents != 1800 {
+		t.Fatalf("persisted price: %d", got.PriceCents)
+	}
+	call("GET", "/api/products/"+removed.ID, "", 404)
+	call("GET", "/api/stats", "", 200)
+	call("GET", "/", "", 200)
 }
