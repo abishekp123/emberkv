@@ -206,3 +206,76 @@ func TestOpenRejectsUninspectableBackup(t *testing.T) {
 	}
 	openTestDB(t, dir)
 }
+
+func TestCompactionStartupStates(t *testing.T) {
+	oldRecord, err := encodeRecord(opSet, []byte("key"), []byte("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRecord, err := encodeRecord(opSet, []byte("key"), []byte("new"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name                 string
+		active, backup, temp bool
+		corrupt              bool
+		want                 string
+	}{
+		{"active", true, false, false, false, "new"},
+		{"before-backup", true, false, true, false, "new"},
+		{"after-backup", false, true, true, false, "old"},
+		{"after-install", true, true, false, false, "new"},
+		{"leftover-temp-and-backup", true, true, true, false, "new"},
+		{"corrupt-active-with-backup", true, true, false, true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "emberkv.log")
+			active := bytes.Clone(newRecord)
+			if tc.corrupt {
+				active[len(active)-1] ^= 1
+			}
+			for name, present := range map[string]bool{path: tc.active, path + ".bak": tc.backup, path + ".tmp": tc.temp} {
+				if !present {
+					continue
+				}
+				data := oldRecord
+				if name == path {
+					data = active
+				}
+				if err := os.WriteFile(name, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.corrupt {
+				db, err := Open(dir)
+				if db != nil {
+					db.Close()
+				}
+				if !errors.Is(err, ErrInvalidRecord) {
+					t.Fatalf("Open = %v", err)
+				}
+				for name, want := range map[string][]byte{path: active, path + ".bak": oldRecord} {
+					got, err := os.ReadFile(name)
+					if err != nil || !bytes.Equal(got, want) {
+						t.Fatalf("%s modified after failed recovery", name)
+					}
+				}
+				return
+			}
+			db := openTestDB(t, dir)
+			assertValue(t, db, "key", tc.want, true)
+			setTestValue(t, db, "after", "durable")
+			if err := db.Compact(); err != nil {
+				t.Fatal(err)
+			}
+			setTestValue(t, db, "post-compact", "durable")
+			closeTestDB(t, db)
+			db = openTestDB(t, dir)
+			assertValue(t, db, "key", tc.want, true)
+			assertValue(t, db, "after", "durable", true)
+			assertValue(t, db, "post-compact", "durable", true)
+		})
+	}
+}
