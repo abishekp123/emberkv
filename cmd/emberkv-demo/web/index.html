@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmberKV · Product catalog</title>
+<link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script>
+</head>
+<body>
+<header class="topbar"><a class="brand" href="/" aria-label="EmberKV catalog"><span class="brand-mark">e</span> emberkv<span class="brand-divider">/</span><span class="brand-sub">Catalog</span></a><span class="local-badge"><span></span> Local workspace</span></header>
+<main>
+<section class="intro"><div><p class="eyebrow">PRODUCT WORKSPACE</p><h1>A little catalog.<br>A place for everything.</h1><p class="lede">Create, refine, and keep your products in one place.</p></div><button id="new-product" class="primary">＋ New product</button></section>
+<div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+<section class="metrics" aria-label="Storage statistics">
+<article><span>Live keys</span><strong id="live-keys">—</strong><small>Current records in this database</small></article>
+<article><span>Live data</span><strong id="live-bytes">—</strong><small>Key and value bytes</small></article>
+<article><span>Log on disk</span><strong id="log-bytes">—</strong><small>Includes earlier updates and deletions</small></article>
+</section>
+<div class="workspace">
+<section class="catalog panel" aria-labelledby="catalog-title">
+<div class="panel-heading"><div><h2 id="catalog-title">Products</h2><p>Ordered by product ID · 10 per page</p></div><button id="refresh" class="quiet">↻ Refresh</button></div>
+<div id="product-list" aria-busy="true">
+<div id="empty-state" class="empty"><span class="empty-icon" aria-hidden="true">▧</span><h3 id="empty-title">Loading your catalog…</h3><p id="empty-message">Fetching products from your local workspace.</p></div>
+<div class="table-scroll"><table id="products-table" hidden><thead><tr><th scope="col">PRODUCT</th><th scope="col">PRICE</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="product-rows"></tbody></table></div>
+</div>
+<div class="pagination"><span id="page-label">Page 1</span><div><button id="previous" class="quiet" disabled>← Previous</button><button id="next" class="quiet" disabled>Next →</button></div></div>
+</section>
+<aside class="panel editor" aria-labelledby="editor-title">
+<div class="panel-heading"><div><p class="eyebrow">MAKE IT YOURS</p><h2 id="editor-title">Add a product</h2></div><span class="editor-dot" aria-hidden="true"></span></div>
+<form id="product-form"><fieldset id="product-fields"><input type="hidden" id="product-id">
+<label for="name">Product name <span>required</span></label><input id="name" name="name" maxlength="120" required placeholder="e.g. Everyday notebook" autocomplete="off">
+<label for="description">Description</label><textarea id="description" name="description" maxlength="2000" rows="4" placeholder="What makes it useful?"></textarea>
+<label for="price">Price in cents <span>required</span></label><input id="price" name="price" type="number" min="0" max="1000000000" step="1" required placeholder="2400" inputmode="numeric"><p class="field-hint">2,400 cents displays as $24.00. Zero is allowed.</p>
+<div class="form-actions"><button type="submit" id="save" class="primary">Add product</button><button type="button" id="cancel" class="quiet" hidden>Cancel edit</button></div>
+</fieldset></form><p class="editor-note">Saved products stay here when you restart the demo.</p>
+</aside>
+</div>
+<section class="storage panel" aria-labelledby="storage-title"><div><p class="eyebrow">A LITTLE HOUSEKEEPING</p><h2 id="storage-title">Keep the log tidy</h2><p>Compaction removes old versions and deleted records. Your current products stay the same.</p><p id="compact-result" class="compact-result" role="status"></p></div><button id="compact" class="secondary">Compact storage</button></section>
+<footer><span>EmberKV · A small, persistent workspace</span><span>Local demo · No accounts or checkout</span></footer>
+</main>
+<dialog id="delete-dialog"><form method="dialog"><h2>Delete this product?</h2><p id="delete-name"></p><p>The product will be removed from your catalog.</p><div class="dialog-actions"><button class="quiet" value="cancel">Keep product</button><button id="confirm-delete" class="danger" type="button">Delete product</button></div></form></dialog>
+</body>
+</html>

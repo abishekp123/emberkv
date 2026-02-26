@@ -11,3 +11,7 @@
 
 # Local DBs
 /tmp/emberkv*
+
+# Demo binary and local data
+/emberkv-demo
+/catalog-data/
