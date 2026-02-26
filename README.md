@@ -1,153 +1,169 @@
-# emberkv
+# EmberKV
 
-A small persistent key-value database in Go that demonstrates append-only logging, in-memory indexing, crash recovery, and safe compaction.
+EmberKV is a small persistent key-value engine written in Go, plus a local product-catalog demo. It is an educational project: the storage format, recovery rules, and failure handling are small enough to read and explain. It is not a production database.
 
-This project is intentionally compact and auditable so it can be explained in a software engineering interview.
+The engine is **embedded**: your Go program opens a directory and calls methods directly. It does not run a network server. The optional catalog demo adds a normal HTTP server so a browser can use it:
 
-## Quick start
-
-```bash
-go build -o emberkv ./cmd/emberkv
-./emberkv -dir /tmp/emberkv-demo -cmd set -key first -value hello
-./emberkv -dir /tmp/emberkv-demo -cmd get -key first
-./emberkv -dir /tmp/emberkv-demo -cmd delete -key first
+```text
+Browser → Go HTTP handlers → one shared EmberKV handle → local log files
 ```
 
-## Basic usage
+There are no external Go dependencies, frontend frameworks, or other database backends. All live keys and values are kept in RAM. One mutex serializes engine operations, and an OS file lock gives one open handle exclusive ownership of a database directory.
+
+## Build and use the CLI
+
+Run these commands from the repository root. The module and CI use Go 1.27.3; Linux and macOS with local filesystems are supported.
+
+```bash
+go version
+go build -o emberkv ./cmd/emberkv
+go build -o emberkv-demo ./cmd/emberkv-demo
+
+db_dir="$(mktemp -d)"
+./emberkv -dir "$db_dir" -cmd set -key greeting -value hello
+./emberkv -dir "$db_dir" -cmd get -key greeting
+./emberkv -dir "$db_dir" -cmd compact
+./emberkv -dir "$db_dir" -cmd delete -key greeting
+./emberkv -dir "$db_dir" -cmd get -key greeting
+```
+
+The two reads print `hello` and `<missing>`. Each invocation closes and reopens the database, so this also exercises persistence. Empty values are allowed; empty keys are not. Keys, values, and their combined payload are each limited to 1 MiB. The CLI accepts text; the library accepts arbitrary bytes.
+
+## Run the catalog
+
+```bash
+go build -o emberkv-demo ./cmd/emberkv-demo
+./emberkv-demo -addr 127.0.0.1:8080 -dir ./catalog-data
+```
+
+Open **http://127.0.0.1:8080/**. Add products, edit their descriptions and prices, page through the list, delete a product, and compact the log. The page shows actual live-key, logical-byte, and log-size statistics. Compaction reports the measured size before and after; a legacy format upgrade can increase a small log's size.
+
+Stop with Ctrl-C, then run the same command and directory to see the saved catalog again. Shutdown stops admitting requests, drains handlers, and then closes the database. A second process cannot open the same directory while the demo owns it.
+
+This is a local demonstration without authentication. The default address is loopback. Changing `-addr` can expose it to other machines; it has no accounts or access control. Cross-origin browser mutations are rejected, but this is not authentication. Fault injection is confined to the recovery script and tests, never the web UI.
+
+### HTTP API
+
+Each product is one JSON value at `product:<id>`. IDs are generated from 128 random bits. There is no separate persistent ID list. Products have `id`, `name`, `description`, and `price_cents`; writes supply only the latter three fields.
+
+| Method | Path | Result |
+| --- | --- | --- |
+| POST | `/api/products` | Create; `201`, product JSON, and `Location` |
+| GET | `/api/products/{id}` | Retrieve; `200`, or `404` if absent |
+| PUT | `/api/products/{id}` | Replace fields on an existing product; `200` |
+| DELETE | `/api/products/{id}` | Delete an existing product; `204` |
+| GET | `/api/products?limit=20&after=ID` | `{products, next_after}` in ID order |
+| GET | `/api/stats` | `{live_keys, live_bytes, log_bytes}` |
+| POST | `/api/compact` | `{before, after}` statistics |
+
+`limit` defaults to 20 and must be 1–100. Use the returned `next_after` as the next page's `after`; an empty value means there is no next page. IDs sort lexicographically, not by creation time. Pages across concurrent edits are not a transactionally consistent snapshot.
+
+Names are required, trimmed, and limited to 120 Unicode code points. Descriptions are optional, trimmed, and limited to 2,000 code points. `price_cents` is required and must be an integer from 0 through 1,000,000,000. The UI displays cents as dollar amounts. Requests must be a single UTF-8 JSON object, at most 16 KiB, with `Content-Type: application/json`; unknown fields and malformed JSON are rejected.
+
+```bash
+curl -i http://127.0.0.1:8080/api/products \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Everyday notebook","description":"Plain paper, sturdy cover","price_cents":2400}'
+curl 'http://127.0.0.1:8080/api/products?limit=10'
+curl http://127.0.0.1:8080/api/stats
+curl -X POST http://127.0.0.1:8080/api/compact
+```
+
+Validation failures use `400`, oversized requests `413`, and incorrect content type `415`. Storage failures produce an error message; an unusable handle returns `503` and requires restarting the demo. Check the saved product after restart before retrying an uncertain mutation.
+
+## Use the Go library
 
 ```go
 package main
 
 import (
     "fmt"
+    "log"
 
     "github.com/abishekp123/emberkv"
 )
 
 func main() {
-    db, err := emberkv.Open("/tmp/emberkv")
-    if err != nil {
-        panic(err)
-    }
-    defer db.Close()
+    db, err := emberkv.Open("./example-data")
+    if err != nil { log.Fatal(err) }
+    defer func() { if err := db.Close(); err != nil { log.Print(err) } }()
 
-    if err := db.Set([]byte("user:1"), []byte("alice")); err != nil {
-        panic(err)
+    if err := db.Set([]byte("product:demo"), []byte("notebook")); err != nil {
+        log.Print(err)
+        return
     }
-    value, ok, err := db.Get([]byte("user:1"))
-    if err != nil {
-        panic(err)
-    }
-    fmt.Println(ok, string(value))
+    value, found, err := db.Get([]byte("product:demo"))
+    if err != nil { log.Print(err); return }
+    fmt.Println(string(value), found)
+
+    entries, err := db.Scan([]byte("product:"), nil, 20)
+    if err != nil { log.Print(err); return }
+    fmt.Println("page entries:", len(entries))
+    stats, err := db.Stats()
+    if err != nil { log.Print(err); return }
+    fmt.Printf("keys=%d live=%d log=%d\n", stats.LiveKeys, stats.LiveBytes, stats.LogBytes)
 }
 ```
 
-## Architecture
+`Stats` computes live bytes by walking the map and obtains log size from the active file, all under the mutex. Logical bytes include keys and values, not Go allocation overhead. `Scan(prefix, after, limit)` requires a limit of 1–1,000. It returns copies, strictly after the cursor in bytewise order. Empty prefix matches everything. A nonempty cursor must match the prefix but need not still exist. Use the last returned key to continue; an empty page marks the end.
 
-The database has four small moving parts:
+Scanning visits all N live keys and sorts M matches: O(N + M log M) time and O(M) temporary key references, plus returned copies. The result limit bounds the returned data, not total sorting work. This keeps the map design simple and is intended for small datasets.
 
-1. append-only log: `emberkv.log` stores complete binary records in order
-2. in-memory hash map: the live state is rebuilt from the log on open
-3. file lock: a single local writer is allowed to hold the lock file
-4. compaction: a fresh log is written from the live index and installed with a synced backup/replacement protocol
+## Storage guarantees and compatibility
 
-Each mutation is a versioned record with magic bytes, operation, key/value lengths, header and record checksums, and payload. Recovery truncates and syncs an incomplete final record before accepting writes. Complete invalid records cause Open to return `ErrInvalidRecord` without modifying the log. See [DESIGN.md](DESIGN.md) for the format and durability contract.
+Successful Set/Delete means the complete record was appended and the file sync succeeded, under the local filesystem assumptions in [DESIGN.md](DESIGN.md). The map changes only after that success. Creation, recovery repair, and compaction also sync the relevant directory entries.
 
-## Crash-recovery demo
+After an uncertain write, short write, failed sync, or compaction transition, normal operations return an error matching `emberkv.ErrNeedsRecovery`. Use `errors.Is` to check it. Close and reopen; a failed mutation may still be present after replay. An I/O error does **not** promise rollback. Close attempts all cleanup and is idempotent.
+
+Recovery truncates and syncs a consistent incomplete final record before allowing new writes. Visibly malformed headers, invalid lengths, unknown versions, and checksum mismatches return `ErrInvalidRecord` with the record offset. A corrupt log is not silently presented as a healthy partial database or overwritten with a potentially stale backup.
+
+New records use version 2: a CRC32 IEEE header checksum and a CRC32 IEEE checksum covering record metadata and payload. Version 1 records remain readable with their original payload-only protection. New writes use v2; compaction rewrites live records as v2. **Do not reopen a log with an older EmberKV binary after v2 writes.** Old metadata damage cannot be detected retroactively. There is no automatic salvage tool for arbitrary corruption; preserve the log and restore trusted data separately.
+
+## Verify and demonstrate recovery
 
 ```bash
-chmod +x ./scripts/recovery-demo.sh
+test -z "$(gofmt -l .)"
+go vet ./...
+go test ./...
+go test -race ./...
+go test -run '^$' -fuzz '^FuzzParseHeader$' -fuzztime=10s -parallel=2
+go test -run '^$' -fuzz '^FuzzRecordRoundTrip$' -fuzztime=10s -parallel=2
+go test -run '^$' -fuzz '^FuzzRecovery$' -fuzztime=10s -parallel=2
+go test -run TestLiveHTTPRestart -v ./cmd/emberkv-demo
 ./scripts/recovery-demo.sh
 ```
 
-## Benchmarks
+The script creates and cleans up its own disposable directory. It appends a valid incomplete header, recovers, writes new data, and checks both old and new values after additional reopen and compaction. It exits nonzero if any check fails. It accepts no directory argument and cannot be pointed at an existing database.
 
-Run reproducible local checks with:
+Tests include every truncation boundary, header/payload corruption, filesystem failure injection, startup file combinations, lock behavior across processes, copy isolation, concurrent access, randomized operations with reopen/compaction, operational APIs, and HTTP behavior. Live HTTP tests check CRUD, compaction, and restart persistence over real localhost connections. CI runs formatting, vet, tests, race checks, bounded fuzzing, and benchmarks on Linux/macOS; no timing threshold is a correctness gate.
+
+### Benchmarks
 
 ```bash
 go test -run '^$' -bench . -benchtime=100ms -benchmem ./...
 ```
 
-Set measures durable writes with a sync per mutation. Get uses precomputed keys and includes copying the result. Reopen measures Open/index rebuild on an existing 500-record database; fixture creation and Close are outside the timer. Compact restores the same 2,000-set/200-delete log before each timed compaction. The OS page cache is not cleared, so these are not cold-disk benchmarks.
+Fixtures and cleanup are outside measured regions. Set measures durable overwrites over 1,000 precomputed keys with one sync per write, at 32/256/4,096-byte values. Get reads the in-memory map and copies the result. Reopen measures Open/index rebuilding at 100 and 10,000 keys. Compaction separates restored stale logs from repeated compaction of an already compacted log. OS caches are not cleared; these are not cold-disk measurements.
 
-Earlier published reopen figures included writing the fixture and leaked reopened handles; those numbers have been removed. Measure on your target filesystem before comparing performance.
+One short local run on Apple M3, macOS 27.2 arm64, Go 1.27.3 using the command above measured:
 
-## Verification guarantees
+| Workload | Time/op | Bytes/op | Allocs/op |
+| --- | ---: | ---: | ---: |
+| Set, 256-byte value | 2.529 ms | 592 | 3 |
+| Get, 1,000 keys, 256-byte value | 69.86 ns | 256 | 1 |
+| Reopen, 10,000 keys, 256-byte value | 22.84 ms | 7,410,355 | 40,102 |
+| Compact stale log, 1,000 original keys, 256-byte values | 14.98 ms | 255,384 | 785 |
+| Compact already compacted log, same live contents | 16.52 ms | 255,576 | 785 |
 
-The test suite checks the following behaviors:
+The stale fixture writes each key twice and deletes every fourth key, leaving 750 live keys. Short runs vary with the filesystem and other activity; the ordering of the two compaction times is not evidence that stale logs are faster.
 
-- `Set`, `Get`, `Delete`, and `Compact` behave correctly for the expected path
-- missing keys and empty values are distinguished properly
-- invalid or oversized keys and values are rejected before allocation
-- reopen and index rebuild preserve the last valid state
-- valid incomplete tails are truncated and synced; malformed short headers are rejected
-- complete header corruption and checksum failures reject Open without modifying the log
-- writes after incomplete-tail recovery survive another reopen
-- failed appends and uncertain compaction failures block operations until close/reopen
-- legacy and mixed-version logs remain readable; compaction upgrades live records
-- concurrent callers, process locking, and returned-value isolation behave correctly
-- CLI operations and argument/error paths are exercised
-- compaction removes stale entries without reintroducing deleted keys
-- the store rejects operations after `Close`
+## Remaining tradeoffs
 
-Fault injection tests do not simulate every power-loss or hardware failure. The remaining design assumptions are explicit: there is still a single-process writer model, no replication, and no guarantee beyond local single-host durability on a normal filesystem.
+- All live data must fit in RAM; startup replays the entire active log.
+- A single mutex means writes, reads, scans, and compaction block each other.
+- Per-write sync favors a simple durability contract over throughput.
+- The demo uses a mutation mutex for check/write sequences; edits are last-writer-wins, without version checks.
+- No transactions, replication, authentication, Windows support, or network-filesystem guarantees.
+- File and directory sync assumptions are not proof against every hardware or power-loss failure.
 
-## Public API
-
-```go
-import "github.com/abishekp123/emberkv"
-
-db, err := emberkv.Open("/tmp/emberkv")
-if err != nil { panic(err) }
-defer db.Close()
-
-if err := db.Set([]byte("user:1"), []byte("alice")); err != nil { panic(err) }
-value, ok, err := db.Get([]byte("user:1"))
-if err != nil { panic(err) }
-if ok {
-    fmt.Println(string(value))
-}
-```
-
-## Format upgrade and storage errors
-
-New writes use version 2, which protects header metadata as well as payloads. Existing version 1 logs remain readable; Compact upgrades live records. Do not use an older emberkv binary after writing version 2 records. Legacy records retain their original payload-only checksum protection until rewritten.
-
-After a partial write, failed sync, or uncertain compaction error, operations return an error matching `ErrNeedsRecovery` (check with `errors.Is(err, emberkv.ErrNeedsRecovery)`). Close and reopen before continuing. A failed mutation may still appear after recovery, so reconcile its outcome before retrying. Complete corruption returns `ErrInvalidRecord`; preserve the log and restore from a trusted backup rather than appending past it.
-
-## Limitations
-
-- single-process writer model
-- local-filesystem durability only
-- no replication or transactions
-- no multi-key atomic operations
-- complete corruption is reported rather than automatically salvaged
-- failed writes can have an uncertain outcome; close/reopen and reconcile before retrying
-- compaction is intentionally conservative and does not try to recover from concurrent file mutation
-
-## Interview questions
-
-1. Why is the design append-only instead of in-place updates?
-   - The append-only log keeps crash recovery simple: the last valid state is reconstructed by replaying valid records from the beginning, and recovery only needs to remove an incomplete trailing record; complete corruption is reported.
-
-2. How do you prevent stale values from reappearing after compaction?
-   - Compaction rebuilds a fresh log from the current in-memory index and never replays tombstoned or deleted entries. The active log is replaced via a synced backup-first rename sequence. An error after the swap begins blocks further operations until close/reopen.
-
-3. What happens when the process crashes mid-write?
-   - Recovery truncates and syncs the incomplete final record before allowing new writes. Complete corrupt records instead cause Open to fail.
-
-4. Why not just keep the log as the source of truth and skip the hash index?
-   - The in-memory map makes lookups cheap and keeps reads O(1) for common key access, while still allowing recovery by rebuilding the map from the log on open.
-
-5. What is the main tradeoff of the current implementation?
-   - It is simple and auditable, but it is intentionally not a distributed or highly concurrent database. It assumes a single local writer and ordinary filesystem semantics.
-
-## Release review checklist
-
-- Go toolchain: 1.27.3 confirmed locally
-- storage semantics: tests cover set/get/delete, reopen, corruption, compaction, and random map comparison
-- recovery demo: run from `./scripts/recovery-demo.sh`
-- CI: Linux/macOS jobs on `main` and `master` check formatting, vet, tests, race detection, fuzzing, and benchmark execution
-- remote: `origin` is configured; publication and remote CI status must be checked separately
-
-The original staged commits through `94c8b65` used reconstructed February 2026 timestamps. Later commits keep their actual creation dates; existing history has not been rewritten.
+See [DESIGN.md](DESIGN.md) for the format and ordering argument, and [WALKTHROUGH.md](WALKTHROUGH.md) for a short interview explanation. Original staged commits through `94c8b65` have reconstructed February 2026 timestamps; later commits retain their actual dates. Existing history has not been rewritten.

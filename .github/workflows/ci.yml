@@ -31,3 +31,6 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzRecordRoundTrip$' -fuzztime=10s -parallel=2
       - run: go test -run '^$' -fuzz '^FuzzRecovery$' -fuzztime=10s -parallel=2
       - run: go test -run '^$' -bench 'Benchmark(Set|Get|Reopen|Compact)$' -benchtime=100ms -benchmem ./...
+      - run: go build -o emberkv ./cmd/emberkv
+      - run: go build -o emberkv-demo ./cmd/emberkv-demo
+      - run: ./scripts/recovery-demo.sh
