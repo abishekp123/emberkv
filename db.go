@@ -40,6 +40,7 @@ var (
 
 // Keep filesystem dependencies per DB so failure tests do not change global state.
 type logFile interface {
+	Stat() (os.FileInfo, error)
 	Write([]byte) (int, error)
 	Sync() error
 	Truncate(int64) error
