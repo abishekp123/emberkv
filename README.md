@@ -49,9 +49,9 @@ The database has four small moving parts:
 1. append-only log: `emberkv.log` stores complete binary records in order
 2. in-memory hash map: the live state is rebuilt from the log on open
 3. file lock: a single local writer is allowed to hold the lock file
-4. compaction: a fresh log is written from the live index and atomically swapped in
+4. compaction: a fresh log is written from the live index and installed with a synced backup/replacement protocol
 
-Each mutation is a record with magic bytes, version, op code, key/value lengths, checksum, and payload. Recovery stops at the first invalid or truncated record, which preserves the last valid state while rejecting partial trailing writes.
+Each mutation is a versioned record with magic bytes, operation, key/value lengths, header and record checksums, and payload. Recovery truncates and syncs an incomplete final record before accepting writes. Complete invalid records cause Open to return `ErrInvalidRecord` without modifying the log. See [DESIGN.md](DESIGN.md) for the format and durability contract.
 
 ## Crash-recovery demo
 
@@ -60,32 +60,37 @@ chmod +x ./scripts/recovery-demo.sh
 ./scripts/recovery-demo.sh
 ```
 
-## Benchmark results
+## Benchmarks
 
-Measured on macOS 15.2 arm64 with Go 1.27.3 on Apple M3 hardware. The numbers below are the actual results from the local environment and represent the current implementation under the default durable-write policy (`fsync` after each append).
+Run reproducible local checks with:
 
-- `BenchmarkSet/value-32`: 2.62 ms/op, 274 B/op, 4 allocs/op
-- `BenchmarkSet/value-256`: 2.78 ms/op, 656 B/op, 4 allocs/op
-- `BenchmarkGet`: 62.83 ns/op, 37 B/op, 2 allocs/op
-- `BenchmarkReopen`: 1.26 s/op, 274736 B/op, 4341 allocs/op
-- `BenchmarkCompact`: 12.8 ms/op, 137794 B/op, 1829 allocs/op
+```bash
+go test -run '^$' -bench . -benchtime=100ms -benchmem ./...
+```
 
-The reopen and compaction benchmarks are cold-start measurements from disk; the read benchmark is warm-cache style from the in-memory index after the values have been loaded.
+Set measures durable writes with a sync per mutation. Get uses precomputed keys and includes copying the result. Reopen measures Open/index rebuild on an existing 500-record database; fixture creation and Close are outside the timer. Compact restores the same 2,000-set/200-delete log before each timed compaction. The OS page cache is not cleared, so these are not cold-disk benchmarks.
+
+Earlier published reopen figures included writing the fixture and leaked reopened handles; those numbers have been removed. Measure on your target filesystem before comparing performance.
 
 ## Verification guarantees
 
-The test suite establishes the following behavior as code-level guarantees in this repository:
+The test suite checks the following behaviors:
 
 - `Set`, `Get`, `Delete`, and `Compact` behave correctly for the expected path
 - missing keys and empty values are distinguished properly
 - invalid or oversized keys and values are rejected before allocation
 - reopen and index rebuild preserve the last valid state
 - final truncated records are ignored without losing the previous valid database state
-- checksum failures and corrupt tail data stop recovery conservatively
+- complete header corruption and checksum failures reject Open without modifying the log
+- writes after incomplete-tail recovery survive another reopen
+- failed appends and uncertain compaction failures block operations until close/reopen
+- legacy and mixed-version logs remain readable; compaction upgrades live records
+- concurrent callers, process locking, and returned-value isolation behave correctly
+- CLI operations and argument/error paths are exercised
 - compaction removes stale entries without reintroducing deleted keys
 - the store rejects operations after `Close`
 
-The remaining design assumptions are intentionally explicit: there is still a single-process writer model, no replication, and no guarantee beyond local single-host durability on a normal filesystem.
+Fault injection tests do not simulate every power-loss or hardware failure. The remaining design assumptions are explicit: there is still a single-process writer model, no replication, and no guarantee beyond local single-host durability on a normal filesystem.
 
 ## Public API
 
@@ -104,13 +109,20 @@ if ok {
 }
 ```
 
+## Format upgrade and storage errors
+
+New writes use version 2, which protects header metadata as well as payloads. Existing version 1 logs remain readable; Compact upgrades live records. Do not use an older emberkv binary after writing version 2 records. Legacy records retain their original payload-only checksum protection until rewritten.
+
+After a partial write, failed sync, or uncertain compaction error, operations return an error matching `ErrNeedsRecovery`. Close and reopen before continuing. A failed mutation may still appear after recovery, so reconcile its outcome before retrying. Complete corruption returns `ErrInvalidRecord`; preserve the log and restore from a trusted backup rather than appending past it.
+
 ## Limitations
 
 - single-process writer model
 - local-filesystem durability only
 - no replication or transactions
 - no multi-key atomic operations
-- recovery stops at the first invalid record rather than trying to salvage later bytes
+- complete corruption is reported rather than automatically salvaged
+- failed writes can have an uncertain outcome; close/reopen and reconcile before retrying
 - compaction is intentionally conservative and does not try to recover from concurrent file mutation
 
 ## Interview questions
@@ -119,10 +131,10 @@ if ok {
    - The append-only log keeps crash recovery simple: the last valid state is reconstructed by replaying valid records from the beginning, and we never have to repair a damaged file in place.
 
 2. How do you prevent stale values from reappearing after compaction?
-   - Compaction rebuilds a fresh log from the current in-memory index and never replays tombstoned or deleted entries. The active log is swapped via a backup-first rename sequence so there is a safe fallback.
+   - Compaction rebuilds a fresh log from the current in-memory index and never replays tombstoned or deleted entries. The active log is replaced via a synced backup-first rename sequence. An error after the swap begins blocks further operations until close/reopen.
 
 3. What happens when the process crashes mid-write?
-   - Recovery ignores the final partial record because the file ends before the full record header or payload can be read. The database preserves the last complete state.
+   - Recovery truncates and syncs the incomplete final record before allowing new writes. Complete corrupt records instead cause Open to fail.
 
 4. Why not just keep the log as the source of truth and skip the hash index?
    - The in-memory map makes lookups cheap and keeps reads O(1) for common key access, while still allowing recovery by rebuilding the map from the log on open.
@@ -135,7 +147,7 @@ if ok {
 - Go toolchain: 1.27.3 confirmed locally
 - storage semantics: tests cover set/get/delete, reopen, corruption, compaction, and random map comparison
 - recovery demo: run from `./scripts/recovery-demo.sh`
-- CI: GitHub Actions runs `go vet`, `go test`, race detection, and benchmark verification
-- publication: pending GitHub authentication and remote creation
+- CI: Linux/macOS jobs on `main` and `master` check formatting, vet, tests, race detection, fuzzing, and benchmark execution
+- remote: `origin` is configured; publication and remote CI status must be checked separately
 
 Commit timestamps were reconstructed to a February 2026 timeline; they do not represent the actual implementation dates.

@@ -14,14 +14,16 @@ import (
 )
 
 const (
-	magicBytes    = "EMBK"
-	versionByte   = 1
-	opSet         = 1
-	opDelete      = 2
-	headerSize    = 20
-	maxKeyBytes   = 1 << 20
-	maxValueBytes = 1 << 20
-	maxEntryBytes = 1 << 20
+	magicBytes       = "EMBK"
+	legacyVersion    = 1
+	versionByte      = 2
+	opSet            = 1
+	opDelete         = 2
+	legacyHeaderSize = 20
+	headerSize       = 24
+	maxKeyBytes      = 1 << 20
+	maxValueBytes    = 1 << 20
+	maxEntryBytes    = 1 << 20
 )
 
 var (
@@ -33,25 +35,54 @@ var (
 	ErrKeyTooLarge   = errors.New("emberkv: key too large")
 	ErrValueTooLarge = errors.New("emberkv: value too large")
 	ErrEntryTooLarge = errors.New("emberkv: entry too large")
+	ErrNeedsRecovery = errors.New("emberkv: uncertain storage state; close and reopen required")
 )
 
-// DB is a single-process persistent key-value store backed by an append-only log.
+// Keep filesystem dependencies per DB so failure tests do not change global state.
+type logFile interface {
+	Write([]byte) (int, error)
+	Sync() error
+	Truncate(int64) error
+	Close() error
+}
+
+type fileOps struct {
+	openFile func(string, int, os.FileMode) (logFile, error)
+	rename   func(string, string) error
+	remove   func(string) error
+	syncDir  func(string) error
+}
+
+func defaultFileOps() fileOps {
+	return fileOps{
+		openFile: func(path string, flags int, mode os.FileMode) (logFile, error) {
+			return os.OpenFile(path, flags, mode)
+		},
+		rename: os.Rename, remove: os.Remove, syncDir: syncDir,
+	}
+}
+
+// DB is a persistent key-value store backed by an append-only log.
+// Its methods are safe for concurrent calls; only one DB may own a directory.
 type DB struct {
 	mu       sync.Mutex
 	dir      string
 	logPath  string
-	log      *os.File
+	log      logFile
 	lockFile *os.File
 	closed   bool
+	fault    error
+	fs       fileOps
 	index    map[string][]byte
 }
 
-// Open creates or reopens a database rooted at directory.
+// Open creates or reopens a database rooted at directory. It repairs incomplete
+// trailing records and rejects complete corruption with ErrInvalidRecord.
 func Open(directory string) (*DB, error) {
 	if directory == "" {
 		return nil, errors.New("emberkv: directory is required")
 	}
-	if err := os.MkdirAll(directory, 0o755); err != nil {
+	if err := makeDurableDir(directory); err != nil {
 		return nil, fmt.Errorf("create dir: %w", err)
 	}
 
@@ -88,15 +119,27 @@ func Open(directory string) (*DB, error) {
 		log:      logFile,
 		lockFile: lockFile,
 		index:    make(map[string][]byte),
+		fs:       defaultFileOps(),
 	}
 	if err := db.rebuildIndex(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	// Persist newly created log entries and any restored backup name before
+	// accepting mutations. File sync alone does not persist directory entries.
+	if err := logFile.Sync(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("sync log on open: %w", err)
+	}
+	if err := db.fs.syncDir(directory); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return db, nil
 }
 
-// Set stores key/value, overwriting any previous value.
+// Set stores key/value, overwriting any previous value. An error matching
+// ErrNeedsRecovery requires Close and Open; the failed mutation may be recovered.
 func (db *DB) Set(key, value []byte) error {
 	if db == nil {
 		return ErrClosed
@@ -114,8 +157,8 @@ func (db *DB) Get(key []byte) ([]byte, bool, error) {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
-		return nil, false, ErrClosed
+	if err := db.stateError(); err != nil {
+		return nil, false, err
 	}
 	if err := validateKey(key); err != nil {
 		return nil, false, err
@@ -145,8 +188,8 @@ func (db *DB) Compact() error {
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
-		return ErrClosed
+	if err := db.stateError(); err != nil {
+		return err
 	}
 
 	entries := make([]string, 0, len(db.index))
@@ -156,69 +199,69 @@ func (db *DB) Compact() error {
 	sort.Strings(entries)
 
 	tempPath := db.logPath + ".tmp"
-	tempFile, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	tempFile, err := db.fs.openFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
 		return fmt.Errorf("create compaction temp: %w", err)
 	}
+	defer db.fs.remove(tempPath)
 	for _, key := range entries {
 		value := db.index[key]
 		record, err := encodeRecord(opSet, []byte(key), value)
 		if err != nil {
 			_ = tempFile.Close()
-			_ = os.Remove(tempPath)
 			return err
 		}
 		if n, err := tempFile.Write(record); err != nil {
 			_ = tempFile.Close()
-			_ = os.Remove(tempPath)
 			return err
 		} else if n != len(record) {
 			_ = tempFile.Close()
-			_ = os.Remove(tempPath)
 			return io.ErrShortWrite
 		}
 	}
 	if err := tempFile.Sync(); err != nil {
 		_ = tempFile.Close()
-		_ = os.Remove(tempPath)
 		return fmt.Errorf("sync compaction temp: %w", err)
 	}
 	if err := tempFile.Close(); err != nil {
-		_ = os.Remove(tempPath)
 		return fmt.Errorf("close compaction temp: %w", err)
 	}
 
 	backupPath := db.logPath + ".bak"
-	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
+	if err := db.fs.remove(backupPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove old backup: %w", err)
 	}
-	if err := os.Rename(db.logPath, backupPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("move active log to backup: %w", err)
+	// From the first rename onward, any failure requires recovery. In
+	// particular, db.log can still point at the backup after a failed swap.
+	if err := db.fs.rename(db.logPath, backupPath); err != nil {
+		return db.fail(fmt.Errorf("move active log to backup: %w", err))
 	}
-	if err := os.Rename(tempPath, db.logPath); err != nil {
-		if _, restoreErr := os.Stat(backupPath); restoreErr == nil {
-			_ = os.Rename(backupPath, db.logPath)
-		}
-		return fmt.Errorf("replace active log: %w", err)
+	if err := db.fs.syncDir(db.dir); err != nil {
+		return db.fail(fmt.Errorf("sync directory after backup: %w", err))
 	}
-	if err := syncDir(db.dir); err != nil {
-		return fmt.Errorf("sync directory after compaction: %w", err)
+	if err := db.fs.rename(tempPath, db.logPath); err != nil {
+		// Open restores the backup if the active name is absent.
+		return db.fail(fmt.Errorf("replace active log: %w", err))
+	}
+	if err := db.fs.syncDir(db.dir); err != nil {
+		return db.fail(fmt.Errorf("sync directory after compaction: %w", err))
 	}
 
 	if err := db.log.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-		return fmt.Errorf("close active log: %w", err)
+		return db.fail(fmt.Errorf("close active log: %w", err))
 	}
-	logFile, err := os.OpenFile(db.logPath, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	db.log = nil
+	logFile, err := db.fs.openFile(db.logPath, os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
-		return fmt.Errorf("reopen log after compaction: %w", err)
+		return db.fail(fmt.Errorf("reopen log after compaction: %w", err))
 	}
 	db.log = logFile
 
-	if err := os.Remove(backupPath); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove backup after compaction: %w", err)
+	if err := db.fs.remove(backupPath); err != nil && !os.IsNotExist(err) {
+		return db.fail(fmt.Errorf("remove backup after compaction: %w", err))
 	}
-	if err := syncDir(db.dir); err != nil {
-		return fmt.Errorf("sync directory after backup cleanup: %w", err)
+	if err := db.fs.syncDir(db.dir); err != nil {
+		return db.fail(fmt.Errorf("sync directory after backup cleanup: %w", err))
 	}
 	return nil
 }
@@ -234,29 +277,43 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
+	var errs []error
 	if db.log != nil {
 		if err := db.log.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-			return fmt.Errorf("close log: %w", err)
+			errs = append(errs, fmt.Errorf("close log: %w", err))
 		}
 		db.log = nil
 	}
 	if db.lockFile != nil {
 		if err := syscall.Flock(int(db.lockFile.Fd()), syscall.LOCK_UN); err != nil && !errors.Is(err, syscall.EBADF) {
-			return fmt.Errorf("release lock: %w", err)
+			errs = append(errs, fmt.Errorf("release lock: %w", err))
 		}
 		if err := db.lockFile.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
-			return fmt.Errorf("close lock file: %w", err)
+			errs = append(errs, fmt.Errorf("close lock file: %w", err))
 		}
 		db.lockFile = nil
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// stateError and fail are called while holding mu.
+func (db *DB) stateError() error {
+	if db.closed {
+		return ErrClosed
+	}
+	return db.fault
+}
+
+func (db *DB) fail(err error) error {
+	db.fault = errors.Join(ErrNeedsRecovery, err)
+	return db.fault
 }
 
 func (db *DB) writeRecord(op byte, key, value []byte) error {
 	db.mu.Lock()
 	defer db.mu.Unlock()
-	if db.closed {
-		return ErrClosed
+	if err := db.stateError(); err != nil {
+		return err
 	}
 	if db.log == nil {
 		return ErrClosed
@@ -267,12 +324,12 @@ func (db *DB) writeRecord(op byte, key, value []byte) error {
 		return err
 	}
 	if n, err := db.log.Write(record); err != nil {
-		return fmt.Errorf("append record: %w", err)
+		return db.fail(fmt.Errorf("append record: %w", err))
 	} else if n != len(record) {
-		return io.ErrShortWrite
+		return db.fail(io.ErrShortWrite)
 	}
 	if err := db.log.Sync(); err != nil {
-		return fmt.Errorf("sync record: %w", err)
+		return db.fail(fmt.Errorf("sync record: %w", err))
 	}
 
 	switch op {
@@ -285,10 +342,10 @@ func (db *DB) writeRecord(op byte, key, value []byte) error {
 }
 
 func encodeRecord(op byte, key, value []byte) ([]byte, error) {
+	if op == opDelete && len(value) != 0 {
+		return nil, fmt.Errorf("%w: delete record with value", ErrInvalidRecord)
+	}
 	if err := validateKeyValue(key, value); err != nil {
-		if op == opDelete {
-			return nil, validateKey(key)
-		}
 		return nil, err
 	}
 	if op != opSet && op != opDelete {
@@ -313,20 +370,39 @@ func encodeRecord(op byte, key, value []byte) ([]byte, error) {
 	if op == opSet {
 		copy(payload[len(key):], value)
 	}
-	checksum := crc32.ChecksumIEEE(payload)
+	checksum := recordChecksum(record[:headerSize], payload)
 	binary.LittleEndian.PutUint32(record[16:20], checksum)
+	// Validate lengths before allocating or deciding that a payload is truncated.
+	binary.LittleEndian.PutUint32(record[20:24], crc32.ChecksumIEEE(record[:20]))
 	return record, nil
 }
 
+func recordChecksum(header, payload []byte) uint32 {
+	if header[4] == legacyVersion {
+		return crc32.ChecksumIEEE(payload)
+	}
+	return crc32.Update(crc32.ChecksumIEEE(header[:16]), crc32.IEEETable, payload)
+}
+
 func parseHeader(header []byte) (byte, uint32, uint32, uint32, error) {
-	if len(header) != headerSize {
+	if len(header) != legacyHeaderSize && len(header) != headerSize {
 		return 0, 0, 0, 0, fmt.Errorf("%w: short header", ErrInvalidRecord)
 	}
 	if string(header[:4]) != magicBytes {
 		return 0, 0, 0, 0, fmt.Errorf("%w: bad magic", ErrInvalidRecord)
 	}
-	if header[4] != versionByte {
+	if header[4] != versionByte && header[4] != legacyVersion {
 		return 0, 0, 0, 0, fmt.Errorf("%w: unsupported version %d", ErrInvalidRecord, header[4])
+	}
+	if header[4] == versionByte {
+		if len(header) != headerSize || crc32.ChecksumIEEE(header[:20]) != binary.LittleEndian.Uint32(header[20:24]) {
+			return 0, 0, 0, 0, fmt.Errorf("%w: header checksum mismatch", ErrInvalidRecord)
+		}
+	} else if len(header) != legacyHeaderSize {
+		return 0, 0, 0, 0, fmt.Errorf("%w: legacy header size", ErrInvalidRecord)
+	}
+	if header[6] != 0 || header[7] != 0 {
+		return 0, 0, 0, 0, fmt.Errorf("%w: nonzero reserved bytes", ErrInvalidRecord)
 	}
 	op := header[5]
 	if op != opSet && op != opDelete {
@@ -334,11 +410,17 @@ func parseHeader(header []byte) (byte, uint32, uint32, uint32, error) {
 	}
 	keyLen := binary.LittleEndian.Uint32(header[8:12])
 	valueLen := binary.LittleEndian.Uint32(header[12:16])
+	if keyLen == 0 {
+		return 0, 0, 0, 0, ErrInvalidKey
+	}
 	if keyLen > maxKeyBytes {
 		return 0, 0, 0, 0, ErrKeyTooLarge
 	}
 	if valueLen > maxValueBytes {
 		return 0, 0, 0, 0, ErrValueTooLarge
+	}
+	if uint64(keyLen)+uint64(valueLen) > maxEntryBytes {
+		return 0, 0, 0, 0, ErrEntryTooLarge
 	}
 	if op == opDelete && valueLen != 0 {
 		return 0, 0, 0, 0, fmt.Errorf("%w: delete record with value", ErrInvalidRecord)
@@ -358,32 +440,43 @@ func (db *DB) rebuildIndex() error {
 	defer file.Close()
 
 	db.index = make(map[string][]byte)
+	var validEnd int64
 	for {
 		var header [headerSize]byte
-		if _, err := io.ReadFull(file, header[:]); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
+		if _, err := io.ReadFull(file, header[:legacyHeaderSize]); err != nil {
+			if err == io.EOF {
 				return nil
+			}
+			if err == io.ErrUnexpectedEOF {
+				return db.truncateTail(validEnd)
 			}
 			return fmt.Errorf("read record header: %w", err)
 		}
+		recordHeaderSize := legacyHeaderSize
+		if header[4] == versionByte {
+			recordHeaderSize = headerSize
+			if _, err := io.ReadFull(file, header[legacyHeaderSize:]); err != nil {
+				if err == io.EOF || err == io.ErrUnexpectedEOF {
+					return db.truncateTail(validEnd)
+				}
+				return fmt.Errorf("read header checksum: %w", err)
+			}
+		}
 
-		op, keyLen, valueLen, checksum, err := parseHeader(header[:])
+		op, keyLen, valueLen, checksum, err := parseHeader(header[:recordHeaderSize])
 		if err != nil {
-			return nil
+			return fmt.Errorf("%w at offset %d: %w", ErrInvalidRecord, validEnd, err)
 		}
 		payloadLen := int(keyLen) + int(valueLen)
-		if payloadLen > maxEntryBytes {
-			return nil
-		}
 		payload := make([]byte, payloadLen)
 		if _, err := io.ReadFull(file, payload); err != nil {
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return nil
+				return db.truncateTail(validEnd)
 			}
 			return fmt.Errorf("read record payload: %w", err)
 		}
-		if crc32.ChecksumIEEE(payload) != checksum {
-			return nil
+		if recordChecksum(header[:], payload) != checksum {
+			return fmt.Errorf("%w at offset %d: checksum mismatch", ErrInvalidRecord, validEnd)
 		}
 
 		key := payload[:keyLen]
@@ -393,10 +486,19 @@ func (db *DB) rebuildIndex() error {
 			db.index[string(key)] = append([]byte(nil), value...)
 		case opDelete:
 			delete(db.index, string(key))
-		default:
-			return nil
 		}
+		validEnd += int64(recordHeaderSize + payloadLen)
 	}
+}
+
+func (db *DB) truncateTail(offset int64) error {
+	if err := db.log.Truncate(offset); err != nil {
+		return fmt.Errorf("truncate incomplete tail: %w", err)
+	}
+	if err := db.log.Sync(); err != nil {
+		return fmt.Errorf("sync repaired log: %w", err)
+	}
+	return nil
 }
 
 func validateKey(key []byte) error {
@@ -439,4 +541,27 @@ func syncDir(dir string) error {
 		return fmt.Errorf("fsync directory: %w", err)
 	}
 	return nil
+}
+
+// Sync each newly created directory entry in its parent, including nested paths.
+func makeDurableDir(dir string) error {
+	dir = filepath.Clean(dir)
+	info, err := os.Stat(dir)
+	if err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if err := makeDurableDir(parent); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil && !os.IsExist(err) {
+		return err
+	}
+	return syncDir(parent)
 }

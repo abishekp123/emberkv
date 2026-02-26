@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestSetGetDelete(t *testing.T) {
@@ -165,14 +164,14 @@ func TestRandomizedReferenceModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
 	}
-	defer db.Close()
+	defer func() { db.Close() }()
 
 	expected := make(map[string][]byte)
 	rng := rand.New(rand.NewSource(42))
 	for i := 0; i < 200; i++ {
 		key := []byte("k")
 		key = append(key, byte(rng.Intn(20)))
-		switch rng.Intn(4) {
+		switch rng.Intn(5) {
 		case 0:
 			value := make([]byte, rng.Intn(16))
 			for j := range value {
@@ -196,15 +195,32 @@ func TestRandomizedReferenceModel(t *testing.T) {
 			if ok != exists || !bytes.Equal(v, want) {
 				t.Fatalf("step %d mismatch: key=%q got=(%v,%v) want=(%v,%v)", i, key, v, ok, want, exists)
 			}
-		default:
+		case 3:
 			if err := db.Compact(); err != nil {
 				t.Fatalf("Compact step %d: %v", i, err)
+			}
+		default:
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			db, err = Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Check all keys, including missing keys, after every operation/reopen.
+		for k := 0; k < 20; k++ {
+			key := []byte{'k', byte(k)}
+			got, ok, err := db.Get(key)
+			want, exists := expected[string(key)]
+			if err != nil || ok != exists || !bytes.Equal(got, want) {
+				t.Fatalf("step %d key %q: got (%q,%v,%v), want (%q,%v)", i, key, got, ok, err, want, exists)
 			}
 		}
 	}
 }
 
-func TestRecoveryAfterCorruptionStopsAtBadRecord(t *testing.T) {
+func TestRecoveryFromShortGarbageTail(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "db")
 	db, err := Open(dir)
 	if err != nil {
@@ -327,8 +343,4 @@ func TestReopenRebuildsIndex(t *testing.T) {
 	if v, ok, err := db.Get([]byte("b")); err != nil || !ok || string(v) != "2" {
 		t.Fatalf("Get(b) after reopen = (%q,%v,%v), want (2,true,nil)", v, ok, err)
 	}
-}
-
-func TestDefaultRandSourceNotNeeded(t *testing.T) {
-	_ = time.Now()
 }
