@@ -125,8 +125,8 @@ func FuzzRecovery(f *testing.F) {
 			if !errors.Is(err, ErrInvalidRecord) {
 				t.Fatalf("corrupt Open = %v", err)
 			}
-			after, err := os.ReadFile(path)
-			if err != nil || !bytes.Equal(data, after) {
+			after, readErr := os.ReadFile(path)
+			if readErr != nil || !bytes.Equal(data, after) {
 				t.Fatal("corruption was silently changed")
 			}
 			if err := os.WriteFile(path, valid, 0600); err != nil {
