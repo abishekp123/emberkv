@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -294,7 +295,18 @@ func TestLiveHTTPAndEmbeddedAssets(t *testing.T) {
 	if response.StatusCode != 201 {
 		t.Fatal(response.Status)
 	}
-	for _, path := range []string{"/", "/style.css", "/app.js"} {
+	index, err := assets.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"/", "/favicon.svg"}
+	for _, match := range regexp.MustCompile(`(?:src|href)="(/assets/[^" ]+)"`).FindAllStringSubmatch(string(index), -1) {
+		paths = append(paths, match[1])
+	}
+	if len(paths) < 4 {
+		t.Fatal("production HTML must reference compiled JS and CSS assets")
+	}
+	for _, path := range paths {
 		resp, err := http.Get(server.URL + path)
 		if err != nil {
 			t.Fatal(err)

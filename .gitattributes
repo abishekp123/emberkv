@@ -1,0 +1,2 @@
+# Vite output includes dependency template literals; never reformat compiled bytes.
+cmd/emberkv-studio/web/** linguist-generated=true -whitespace
