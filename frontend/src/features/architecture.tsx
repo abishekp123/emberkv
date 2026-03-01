@@ -22,17 +22,17 @@ import { ErrorNotice } from "@/components/workbench";
 import { api, errorMessage, type Recovery } from "@/lib/api";
 const stages = [
   {
+    icon: LockKeyhole,
+    title: "Lock",
+    sub: "One engine mutex",
+    detail: "Serialize with reads, scans, and compaction; check handle state.",
+  },
+  {
     icon: TerminalSquare,
     title: "Validate",
     sub: "Key + value ≤ 1 MiB",
     detail:
       "Reject empty keys and invalid lengths before allocating the record.",
-  },
-  {
-    icon: LockKeyhole,
-    title: "Lock",
-    sub: "One engine mutex",
-    detail: "Serialize the operation with reads, scans, and compaction.",
   },
   {
     icon: FileStack,

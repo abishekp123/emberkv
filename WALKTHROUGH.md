@@ -12,9 +12,9 @@ The directory created here is not removed automatically. The recovery fixture be
 
 Open **Key Explorer**, create `user:1001`, choose JSON, and enter `{"name":"Alex","age":21}`. Read it back. Select hex or base64: these are representations of the same stored bytes, not different database types. Switch back to JSON; the value remains unchanged until explicitly saved.
 
-Create another record with a hex key `ff00` and a hex value `00ff80`. Invalid UTF-8 stays intact. Refresh, open the binary key, and inspect the byte counts. A duplicate create is rejected; editing an existing record clearly says **Replace value**. Copy buttons copy the displayed encoding.
+Create another record with a hex key `ff00` and a hex value `00ff80`. Invalid UTF-8 stays intact. Refresh, open the binary key, and inspect the byte counts. A duplicate create is rejected; choosing **Edit** on an existing record explains that saving replaces the stored value. Copy buttons copy the displayed encoding.
 
-Use **Overview → Optional sample records** to add game, settings, commerce, or task records. Explain the confirmation and `sample:` namespace. Loading the same dataset again fails rather than overwriting keys. Samples are ordinary KV records, not separate databases.
+Use **Overview → Explore with sample data** to add game, settings, commerce, or task records. Explain the confirmation and `sample:` namespace. Loading the same dataset again fails rather than overwriting keys. Samples are ordinary KV records, not separate databases.
 
 ## 2. Connect logical state to physical history
 
@@ -42,7 +42,7 @@ Neither a process kill nor an injected fixture proves power-loss safety. Discuss
 
 ## 4. Explain the engineering decisions
 
-Walk through `writeRecord` in `db.go`: validate → encode → append/check length → sync → update map. Explain why updating the map before sync would acknowledge uncertain state. Failed writes can survive a restart, so the handle is poisoned rather than pretending a rollback occurred.
+Walk through `writeRecord` in `db.go`: lock/check state → validate/encode → append/check length → sync → update map. Explain why updating the map before sync would acknowledge uncertain state. Failed writes can survive a restart, so the handle is poisoned rather than pretending a rollback occurred.
 
 `readLogRecord` in `log_reader.go` is shared by recovery and inspection. Lengths and their sum are validated before allocation; the v2 header checksum helps distinguish an incomplete payload from damaged metadata. Unknown versions and checksum failures include the record offset and preserve the log.
 
@@ -56,8 +56,10 @@ The HTTP layer owns one shared database and coordinates compound mutations. The 
 make test
 make test-race
 make vet
-make build
-make test-ui       # optional Node 22+ development check, no npm packages
+make build-go
+make frontend-install  # Node 22.12+, once
+make test-ui
+make test-e2e          # install Chromium first; see frontend/README.md
 make recovery-demo
 make bench
 ```

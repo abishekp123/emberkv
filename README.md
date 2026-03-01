@@ -1,6 +1,6 @@
 # EmberKV · Studio
 
-**An embedded, persistent key-value storage engine in Go, with a local developer workbench.** EmberKV owns its storage: an append-only, checksummed log and an in-memory index. Studio makes that engine inspectable through a lightweight HTTP application, without a frontend framework or another database underneath it.
+**An embedded, persistent key-value storage engine in Go, with a local developer workbench.** EmberKV owns its storage: an append-only, checksummed log and an in-memory index. Studio makes that engine inspectable through a React and TypeScript workbench served by the Go application. No other database sits underneath it.
 
 Store arbitrary key and value bytes—not just products or JSON. Read the complete format, recovery policy, and failure model in [DESIGN.md](DESIGN.md). This is an educational engineering project, not a claim of production readiness.
 
@@ -21,8 +21,8 @@ Open **http://127.0.0.1:8080/**. Keep the terminal running. The server prints it
 # Different port or database directory:
 make dev ADDR=127.0.0.1:8081 DB_DIR=./studio-data
 
-# Standalone executables:
-make build
+# Standalone executables using the checked-in frontend assets:
+make build-go
 ./emberkv-studio -addr 127.0.0.1:8080 -dir ./studio-data
 ```
 
@@ -40,17 +40,21 @@ Only one process may open a database directory. Stop Studio before using the CLI
 | **Developer Console** | Safe `SET`, `GET`, `DELETE`, `SCAN`, `STATS`, `COMPACT`, `HELP`, `CLEAR`; history navigation |
 | **Architecture** | Record layout, ordering decisions, limitations, isolated recovery fixture |
 
-The dark interface uses semantic forms, keyboard focus styles, confirmation dialogs, responsive layouts, and plain JavaScript. Text, JSON, hexadecimal, and base64 are representations of the same bytes. Switching representations preserves bytes or reports an error. JSON formatting is explicit, preserves numeric tokens, and never happens automatically on save. Invalid UTF-8 remains accessible through hex/base64.
+The dark workbench uses official shadcn/ui components, a collapsible sidebar, resizable Explorer panels, self-hosted Geist typography, and keyboard-accessible controls. Existing records open read-only; choose **Edit** before replacing their value. Unsaved drafts and console history survive section navigation. Text, JSON, hexadecimal, and base64 are representations of the same bytes. Switching representations preserves bytes or reports an error. JSON formatting is explicit, preserves numeric tokens, and never happens automatically on save. Invalid UTF-8 remains accessible through hex/base64.
 
 Samples cover game saves, application settings, e-commerce, and tasks. Loading requires confirmation and adds three records under `sample:<dataset>:` to the active database. All keys are checked before writing; collisions add nothing. An I/O failure can leave a partially loaded dataset because the engine has no multi-key transactions.
 
-No UI metrics are simulated. Storage inspection reads the actual log; key/value previews are bounded and labeled. The recovery sandbox is explicitly a controlled fixture, not a crash or power-loss simulation. Browser automation was unavailable during this implementation, so screenshots and visual/keyboard interaction verification are not claimed; see [verification notes](docs/VERIFICATION.md).
+No UI metrics are simulated. Storage inspection reads the actual log; key/value previews are bounded and labeled. The recovery sandbox is explicitly a controlled fixture, not a crash or power-loss simulation. The browser suite exercises the real Go server with a temporary database, including keyboard interaction, clipboard access, responsive layouts, and automated accessibility checks; see [verification notes](docs/VERIFICATION.md).
+
+![EmberKV Studio Key Explorer](docs/screenshots/key-explorer.png)
+
+Actual Chromium captures using disposable test data: [Overview](docs/screenshots/overview.png), [Storage Inspector](docs/screenshots/storage-inspector.png), [Console](docs/screenshots/console.png), [Architecture](docs/screenshots/architecture.png), and [1280px laptop layout](docs/screenshots/laptop.png).
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Browser[Studio: embedded HTML / CSS / JS] --> HTTP[Go HTTP API + command grammar]
+    Browser[Studio: React + TypeScript / shadcn] --> HTTP[Go HTTP API + command grammar]
     HTTP --> DB[One shared DB handle]
     CLI[Text CLI / Go application] --> DB
     DB --> Mutex[Engine mutex]
@@ -96,7 +100,7 @@ Import `github.com/abishekp123/emberkv`. Keys must be nonempty; empty values are
 The CLI accepts text arguments and opens/closes the database on every invocation:
 
 ```bash
-make build
+make build-go
 ./emberkv -dir /tmp/emberkv-example -cmd set -key greeting -value hello
 ./emberkv -dir /tmp/emberkv-example -cmd get -key greeting
 ./emberkv -dir /tmp/emberkv-example -cmd delete -key greeting
@@ -180,17 +184,34 @@ None establishes universal power-loss durability. The contract assumes a local f
 make test
 make test-race
 make vet
-make build
+make build-go
 make recovery-demo
 make bench
 
-# Optional frontend development checks (Node 22+, no npm packages):
+# Frontend development and integration checks (Node 22.12+):
+make frontend-install
 make test-ui
+make build
+cd frontend && npx playwright install chromium && cd ..
+make test-e2e
 ```
 
 The suite covers corruption, every truncation boundary, injected write/sync/rename/cleanup failures, locks, binary data, copy isolation, concurrency, pagination, HTTP validation and live connections, compaction, process crashes, shutdown, and reopening. Four fuzz targets exercise headers, records, recovery, and command parsing. CI targets the actual default branch `master` (also accepts `main`) on Linux and macOS. Local checks passed; a new hosted CI run is not claimed before these commits are pushed.
 
 [Benchmark methodology and measured results](docs/BENCHMARKS.md) include sequential writes, updates, random reads, deletes, prefix scans, mixed workloads, recovery, and compaction. A short Apple M3 run measured 2.51 ms per durable 256-byte update, 68.3 ns per random in-memory read, 14.0 ms to reopen 10,000 256-byte values, and 13.0 ms to compact the stale fixture. These are local measurements, not production throughput promises.
+
+## Frontend development
+
+Normal `make dev` uses checked-in assets and needs only Go. To edit the interface:
+
+```bash
+make frontend-install  # npm ci from the lockfile; Node 22.12+
+make dev               # API server, leave running
+# In another terminal:
+make dev-ui            # Vite at http://127.0.0.1:5173; proxies /api to :8080
+```
+
+`make build` type-checks and compiles the frontend into `cmd/emberkv-studio/web`, then builds both Go binaries. Commit source and generated assets together. `make build-go` uses existing assets without Node. There is no Node server in production, external font request, frontend router, or global state dependency. [Frontend architecture and component workflow](frontend/README.md) explain the build, shadcn provenance, and security tradeoffs.
 
 ## Limits worth understanding
 
