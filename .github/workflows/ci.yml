@@ -30,7 +30,12 @@ jobs:
       - run: go test -run '^$' -fuzz '^FuzzParseHeader$' -fuzztime=10s -parallel=2
       - run: go test -run '^$' -fuzz '^FuzzRecordRoundTrip$' -fuzztime=10s -parallel=2
       - run: go test -run '^$' -fuzz '^FuzzRecovery$' -fuzztime=10s -parallel=2
-      - run: go test -run '^$' -bench 'Benchmark(Set|Get|Reopen|Compact)$' -benchtime=100ms -benchmem ./...
+      - run: go test -run '^$' -bench . -benchtime=100ms -benchmem ./...
       - run: go build -o emberkv ./cmd/emberkv
-      - run: go build -o emberkv-demo ./cmd/emberkv-demo
+      - run: go build -o emberkv-studio ./cmd/emberkv-studio
       - run: ./scripts/recovery-demo.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --test scripts/frontend-test.cjs
+      - run: go test ./cmd/emberkv-studio -run '^$' -fuzz '^FuzzConsoleTokens$' -fuzztime=10s -parallel=2

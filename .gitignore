@@ -15,3 +15,7 @@
 # Demo binary and local data
 /emberkv-demo
 /catalog-data/
+
+# Studio executable and local database
+/emberkv-studio
+/studio-data/
