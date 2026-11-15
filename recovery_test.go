@@ -1,14 +1,18 @@
 package emberkv
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMalformedTailIsNotRepaired(t *testing.T) {
@@ -278,4 +282,89 @@ func TestCompactionStartupStates(t *testing.T) {
 			assertValue(t, db, "post-compact", "durable", true)
 		})
 	}
+}
+
+// The parent kills a separate process only after Set has acknowledged its sync.
+// This verifies process-crash recovery and OS lock release, not a power failure.
+func TestAcknowledgedWriteSurvivesProcessKill(t *testing.T) {
+	if dir := os.Getenv("EMBERKV_CRASH_TEST_DIR"); dir != "" {
+		db, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Set([]byte{255, 0}, []byte{0, 128, 255}); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Set([]byte("updated"), []byte("old")); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Set([]byte("updated"), []byte("new")); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Set([]byte("deleted"), []byte("gone")); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Delete([]byte("deleted")); err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintln(os.Stdout, "SYNCED")
+		// Parent owns the pipe's write end. No deferred Close runs before SIGKILL.
+		var b [1]byte
+		_, _ = os.Stdin.Read(b[:])
+		os.Exit(2)
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAcknowledgedWriteSurvivesProcessKill$")
+	cmd.Env = append(os.Environ(), "EMBERKV_CRASH_TEST_DIR="+dir)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdin.Close()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ready := make(chan bool, 1)
+	go func() { scanner := bufio.NewScanner(stdout); ready <- scanner.Scan() && scanner.Text() == "SYNCED" }()
+	select {
+	case ok := <-ready:
+		if !ok {
+			cmd.Process.Kill()
+			cmd.Wait()
+			t.Fatalf("child did not acknowledge: %s", stderr.String())
+		}
+	case <-ctx.Done():
+		cmd.Wait()
+		t.Fatal("timed out waiting for durable write")
+	}
+	if err = cmd.Process.Kill(); err != nil {
+		cmd.Wait()
+		t.Fatal(err)
+	}
+	if err = cmd.Wait(); err == nil {
+		t.Fatal("child unexpectedly exited normally")
+	}
+	db := openTestDB(t, dir)
+	got, ok, err := db.Get([]byte{255, 0})
+	if err != nil || !ok || !bytes.Equal(got, []byte{0, 128, 255}) {
+		t.Fatalf("binary recovery: %x %v %v", got, ok, err)
+	}
+	assertValue(t, db, "updated", "new", true)
+	assertValue(t, db, "deleted", "", false)
+	setTestValue(t, db, "after-crash", "survives")
+	if err = db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	closeTestDB(t, db)
+	db = openTestDB(t, dir)
+	assertValue(t, db, "after-crash", "survives", true)
+	assertValue(t, db, "updated", "new", true)
 }

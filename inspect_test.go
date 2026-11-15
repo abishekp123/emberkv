@@ -1,6 +1,7 @@
 package emberkv
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"path/filepath"
@@ -224,5 +225,43 @@ func TestBoundedScanMatchesSortedReference(t *testing.T) {
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("pagination mismatch at limit %d", limit)
 		}
+	}
+}
+
+func TestInspectionLimitsAndCorruption(t *testing.T) {
+	dir := t.TempDir()
+	db := openTestDB(t, dir)
+	setTestValue(t, db, "key", "value")
+	for _, tc := range []struct {
+		offset int64
+		limit  int
+		want   error
+	}{{-1, 1, ErrLogCursor}, {0, 0, ErrInvalidLimit}, {0, 101, ErrInvalidLimit}, {999, 1, ErrLogCursor}} {
+		if _, err := db.InspectLog(tc.offset, tc.limit); !errors.Is(err, tc.want) {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+	}
+	path := filepath.Join(dir, "emberkv.log")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := append([]byte(nil), data...)
+	damaged[len(damaged)-1] ^= 1
+	if err = os.WriteFile(path, damaged, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.InspectLog(0, 1); !errors.Is(err, ErrInvalidRecord) {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(after, damaged) {
+		t.Fatal("inspection modified corruption")
+	}
+	if err = os.Truncate(path, MaxInspectBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.InspectLog(0, 1); !errors.Is(err, ErrInspectionLimit) {
+		t.Fatal(err)
 	}
 }
