@@ -1,169 +1,199 @@
-# EmberKV
+# EmberKV · Studio
 
-EmberKV is a small persistent key-value engine written in Go, plus a local product-catalog demo. It is an educational project: the storage format, recovery rules, and failure handling are small enough to read and explain. It is not a production database.
+**An embedded, persistent key-value storage engine in Go, with a local developer workbench.** EmberKV owns its storage: an append-only, checksummed log and an in-memory index. Studio makes that engine inspectable through a lightweight HTTP application, without a frontend framework or another database underneath it.
 
-The engine is **embedded**: your Go program opens a directory and calls methods directly. It does not run a network server. The optional catalog demo adds a normal HTTP server so a browser can use it:
+Store arbitrary key and value bytes—not just products or JSON. Read the complete format, recovery policy, and failure model in [DESIGN.md](DESIGN.md). This is an educational engineering project, not a claim of production readiness.
 
-```text
-Browser → Go HTTP handlers → one shared EmberKV handle → local log files
-```
+## Start locally
 
-There are no external Go dependencies, frontend frameworks, or other database backends. All live keys and values are kept in RAM. One mutex serializes engine operations, and an OS file lock gives one open handle exclusive ownership of a database directory.
-
-## Build and use the CLI
-
-Run these commands from the repository root. The module and CI use Go 1.27.3; Linux and macOS with local filesystems are supported.
+Requirements: Go **1.27.3**, macOS or Linux, and a local filesystem. No external services, npm install, or frontend build are needed.
 
 ```bash
+git clone https://github.com/abishekp123/emberkv.git
+cd emberkv
 go version
-go build -o emberkv ./cmd/emberkv
-go build -o emberkv-demo ./cmd/emberkv-demo
-
-db_dir="$(mktemp -d)"
-./emberkv -dir "$db_dir" -cmd set -key greeting -value hello
-./emberkv -dir "$db_dir" -cmd get -key greeting
-./emberkv -dir "$db_dir" -cmd compact
-./emberkv -dir "$db_dir" -cmd delete -key greeting
-./emberkv -dir "$db_dir" -cmd get -key greeting
+make dev
 ```
 
-The two reads print `hello` and `<missing>`. Each invocation closes and reopens the database, so this also exercises persistence. Empty values are allowed; empty keys are not. Keys, values, and their combined payload are each limited to 1 MiB. The CLI accepts text; the library accepts arbitrary bytes.
-
-## Run the catalog
+Open **http://127.0.0.1:8080/**. Keep the terminal running. The server prints its actual listening URL and database directory. Ctrl-C drains active requests and closes the database; rerun with the same directory to restore your data.
 
 ```bash
-go build -o emberkv-demo ./cmd/emberkv-demo
-./emberkv-demo -addr 127.0.0.1:8080 -dir ./catalog-data
+# Different port or database directory:
+make dev ADDR=127.0.0.1:8081 DB_DIR=./studio-data
+
+# Standalone executables:
+make build
+./emberkv-studio -addr 127.0.0.1:8080 -dir ./studio-data
 ```
 
-Open **http://127.0.0.1:8080/**. Add products, edit their descriptions and prices, page through the list, delete a product, and compact the log. The page shows actual live-key, logical-byte, and log-size statistics. Compaction reports the measured size before and after; a legacy format upgrade can increase a small log's size.
+Defaults are `127.0.0.1:8080` and `./studio-data`. Local database directories and binaries are ignored by Git. A port conflict prints a listen error; choose another port or stop the process using that port. `ERR_CONNECTION_REFUSED` means the server is not reachable at the URL—building the binary alone does not start it.
 
-Stop with Ctrl-C, then run the same command and directory to see the saved catalog again. Shutdown stops admitting requests, drains handlers, and then closes the database. A second process cannot open the same directory while the demo owns it.
+Only one process may open a database directory. Stop Studio before using the CLI on that same directory. Old `catalog-data` directories remain readable with `-dir ./catalog-data`; old product keys become ordinary records. The obsolete catalog server and product-specific API have been removed.
 
-This is a local demonstration without authentication. The default address is loopback. Changing `-addr` can expose it to other machines; it has no accounts or access control. Cross-origin browser mutations are rejected, but this is not authentication. Fault injection is confined to the recovery script and tests, never the web UI.
+## The workbench
 
-### HTTP API
+| Section | Real functionality |
+| --- | --- |
+| **Overview** | Live key count, logical bytes, physical log bytes, storage contract, optional samples |
+| **Key Explorer** | Create, inspect, replace, delete, exact lookup, prefix filter, cursor pagination, size inspection, copy, and refresh |
+| **Storage Inspector** | Validated physical records, offsets, v1/v2 formats, current/superseded records, latest tombstones, compaction and verification |
+| **Developer Console** | Safe `SET`, `GET`, `DELETE`, `SCAN`, `STATS`, `COMPACT`, `HELP`, `CLEAR`; history navigation |
+| **Architecture** | Record layout, ordering decisions, limitations, isolated recovery fixture |
 
-Each product is one JSON value at `product:<id>`. IDs are generated from 128 random bits. There is no separate persistent ID list. Products have `id`, `name`, `description`, and `price_cents`; writes supply only the latter three fields.
+The dark interface uses semantic forms, keyboard focus styles, confirmation dialogs, responsive layouts, and plain JavaScript. Text, JSON, hexadecimal, and base64 are representations of the same bytes. Switching representations preserves bytes or reports an error. JSON formatting is explicit, preserves numeric tokens, and never happens automatically on save. Invalid UTF-8 remains accessible through hex/base64.
 
-| Method | Path | Result |
-| --- | --- | --- |
-| POST | `/api/products` | Create; `201`, product JSON, and `Location` |
-| GET | `/api/products/{id}` | Retrieve; `200`, or `404` if absent |
-| PUT | `/api/products/{id}` | Replace fields on an existing product; `200` |
-| DELETE | `/api/products/{id}` | Delete an existing product; `204` |
-| GET | `/api/products?limit=20&after=ID` | `{products, next_after}` in ID order |
-| GET | `/api/stats` | `{live_keys, live_bytes, log_bytes}` |
-| POST | `/api/compact` | `{before, after}` statistics |
+Samples cover game saves, application settings, e-commerce, and tasks. Loading requires confirmation and adds three records under `sample:<dataset>:` to the active database. All keys are checked before writing; collisions add nothing. An I/O failure can leave a partially loaded dataset because the engine has no multi-key transactions.
 
-`limit` defaults to 20 and must be 1–100. Use the returned `next_after` as the next page's `after`; an empty value means there is no next page. IDs sort lexicographically, not by creation time. Pages across concurrent edits are not a transactionally consistent snapshot.
+No UI metrics are simulated. Storage inspection reads the actual log; key/value previews are bounded and labeled. The recovery sandbox is explicitly a controlled fixture, not a crash or power-loss simulation. Browser automation was unavailable during this implementation, so screenshots and visual/keyboard interaction verification are not claimed; see [verification notes](docs/VERIFICATION.md).
 
-Names are required, trimmed, and limited to 120 Unicode code points. Descriptions are optional, trimmed, and limited to 2,000 code points. `price_cents` is required and must be an integer from 0 through 1,000,000,000. The UI displays cents as dollar amounts. Requests must be a single UTF-8 JSON object, at most 16 KiB, with `Content-Type: application/json`; unknown fields and malformed JSON are rejected.
+## Architecture
 
-```bash
-curl -i http://127.0.0.1:8080/api/products \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"Everyday notebook","description":"Plain paper, sturdy cover","price_cents":2400}'
-curl 'http://127.0.0.1:8080/api/products?limit=10'
-curl http://127.0.0.1:8080/api/stats
-curl -X POST http://127.0.0.1:8080/api/compact
+```mermaid
+flowchart LR
+    Browser[Studio: embedded HTML / CSS / JS] --> HTTP[Go HTTP API + command grammar]
+    HTTP --> DB[One shared DB handle]
+    CLI[Text CLI / Go application] --> DB
+    DB --> Mutex[Engine mutex]
+    Mutex --> Append[Append checksummed record]
+    Append --> Sync[File sync]
+    Sync --> Map[Update in-memory map]
+    Log[(Local append-only log)] --> Replay[Validate and replay on Open]
+    Append --> Log
+    Replay --> Map
 ```
 
-Validation failures use `400`, oversized requests `413`, and incorrect content type `415`. Storage failures produce an error message; an unusable handle returns `503` and requires restarting the demo. Check the saved product after restart before retrying an uncertain mutation.
+The CLI and Studio are alternative owners, not simultaneous processes opening one directory. Studio's Explorer and Console share the same handle. Refresh to observe changes across sections or browser sessions.
 
-## Use the Go library
+Key decisions:
+
+- **Sync before acknowledgment.** The map changes only after the complete append and required sync succeed.
+- **Conservative failure state.** An uncertain write, short write, sync failure, or compaction transition disables normal operations until close and reopen. A failed write may still replay; errors do not promise rollback.
+- **Explicit recovery.** A consistent incomplete final record is truncated and the repair synced. Arbitrary corruption fails with its record offset; the engine never presents a silently shortened database as healthy.
+- **Bounded prefix selection.** Scans walk the map and keep a bounded max-heap, avoiding a second index and write-maintenance overhead. [Measured comparison](docs/BENCHMARKS.md): a 20-key page over 10,000 keys improved from about 947 µs to 113 µs in this environment.
+- **Simple concurrency.** One engine mutex; one application mutation mutex for existence checks, samples, and consistent compaction measurements. Reads return copies. Updates are last-writer-wins, with no edit-version protection.
+
+## Go library
 
 ```go
-package main
+db, err := emberkv.Open("./data")
+if err != nil { return err }
+defer db.Close() // applications should handle Close errors too
 
-import (
-    "fmt"
-    "log"
-
-    "github.com/abishekp123/emberkv"
-)
-
-func main() {
-    db, err := emberkv.Open("./example-data")
-    if err != nil { log.Fatal(err) }
-    defer func() { if err := db.Close(); err != nil { log.Print(err) } }()
-
-    if err := db.Set([]byte("product:demo"), []byte("notebook")); err != nil {
-        log.Print(err)
-        return
-    }
-    value, found, err := db.Get([]byte("product:demo"))
-    if err != nil { log.Print(err); return }
-    fmt.Println(string(value), found)
-
-    entries, err := db.Scan([]byte("product:"), nil, 20)
-    if err != nil { log.Print(err); return }
-    fmt.Println("page entries:", len(entries))
-    stats, err := db.Stats()
-    if err != nil { log.Print(err); return }
-    fmt.Printf("keys=%d live=%d log=%d\n", stats.LiveKeys, stats.LiveBytes, stats.LogBytes)
+if err := db.Set([]byte("user:1001"), []byte(`{"name":"Alex","age":21}`)); err != nil {
+    return err
 }
+value, found, err := db.Get([]byte("user:1001"))
+entries, err := db.Scan([]byte("user:"), nil, 20)
+stats, err := db.Stats()
 ```
 
-`Stats` computes live bytes by walking the map and obtains log size from the active file, all under the mutex. Logical bytes include keys and values, not Go allocation overhead. `Scan(prefix, after, limit)` requires a limit of 1–1,000. It returns copies, strictly after the cursor in bytewise order. Empty prefix matches everything. A nonempty cursor must match the prefix but need not still exist. Use the last returned key to continue; an empty page marks the end.
+Import `github.com/abishekp123/emberkv`. Keys must be nonempty; empty values are valid. Keys, values, and their combined payload are limited to **1 MiB**. `Scan(prefix, after, limit)` returns copies in bytewise order, strictly after the cursor; limit is 1–1,000. A nonempty cursor must match the prefix but need not still exist. Pages across mutations are not a snapshot.
 
-Scanning visits all N live keys and sorts M matches: O(N + M log M) time and O(M) temporary key references, plus returned copies. The result limit bounds the returned data, not total sorting work. This keeps the map design simple and is intended for small datasets.
+`Stats()` counts live payload bytes, excluding Go heap overhead and record headers. `InspectLog(offset, limit)` returns real validated records with 64-byte key and 128-byte value previews; it scans at most 64 MiB and allows 1–100 records per page. Inspecting and scanning hold the mutex and can delay other operations.
 
-## Storage guarantees and compatibility
+## CLI and console
 
-Successful Set/Delete means the complete record was appended and the file sync succeeded, under the local filesystem assumptions in [DESIGN.md](DESIGN.md). The map changes only after that success. Creation, recovery repair, and compaction also sync the relevant directory entries.
-
-After an uncertain write, short write, failed sync, or compaction transition, normal operations return an error matching `emberkv.ErrNeedsRecovery`. Use `errors.Is` to check it. Close and reopen; a failed mutation may still be present after replay. An I/O error does **not** promise rollback. Close attempts all cleanup and is idempotent.
-
-Recovery truncates and syncs a consistent incomplete final record before allowing new writes. Visibly malformed headers, invalid lengths, unknown versions, and checksum mismatches return `ErrInvalidRecord` with the record offset. A corrupt log is not silently presented as a healthy partial database or overwritten with a potentially stale backup.
-
-New records use version 2: a CRC32 IEEE header checksum and a CRC32 IEEE checksum covering record metadata and payload. Version 1 records remain readable with their original payload-only protection. New writes use v2; compaction rewrites live records as v2. **Do not reopen a log with an older EmberKV binary after v2 writes.** Old metadata damage cannot be detected retroactively. There is no automatic salvage tool for arbitrary corruption; preserve the log and restore trusted data separately.
-
-## Verify and demonstrate recovery
+The CLI accepts text arguments and opens/closes the database on every invocation:
 
 ```bash
-test -z "$(gofmt -l .)"
-go vet ./...
-go test ./...
-go test -race ./...
-go test -run '^$' -fuzz '^FuzzParseHeader$' -fuzztime=10s -parallel=2
-go test -run '^$' -fuzz '^FuzzRecordRoundTrip$' -fuzztime=10s -parallel=2
-go test -run '^$' -fuzz '^FuzzRecovery$' -fuzztime=10s -parallel=2
-go test -run TestLiveHTTPRestart -v ./cmd/emberkv-demo
-./scripts/recovery-demo.sh
+make build
+./emberkv -dir /tmp/emberkv-example -cmd set -key greeting -value hello
+./emberkv -dir /tmp/emberkv-example -cmd get -key greeting
+./emberkv -dir /tmp/emberkv-example -cmd delete -key greeting
+./emberkv -dir /tmp/emberkv-example -cmd compact
 ```
 
-The script creates and cleans up its own disposable directory. It appends a valid incomplete header, recovers, writes new data, and checks both old and new values after additional reopen and compaction. It exits nonzero if any check fails. It accepts no directory argument and cannot be pointed at an existing database.
+The browser console uses its own bounded grammar, never a shell or evaluator:
 
-Tests include every truncation boundary, header/payload corruption, filesystem failure injection, startup file combinations, lock behavior across processes, copy isolation, concurrent access, randomized operations with reopen/compaction, operational APIs, and HTTP behavior. Live HTTP tests check CRUD, compaction, and restart persistence over real localhost connections. CI runs formatting, vet, tests, race checks, bounded fuzzing, and benchmarks on Linux/macOS; no timing threshold is a correctness gate.
+```text
+SET user:1001 "{\"name\":\"Alex\",\"age\":21}" json
+SET settings:theme dark
+SET binary ff0080 hex
+SET /wA= AAEC base64 base64
+GET /wA= base64
+SCAN user: 20
+STATS
+DELETE binary
+COMPACT
+HELP
+CLEAR
+```
 
-### Benchmarks
+`SET key value [value-encoding] [key-encoding]` is an explicit upsert. `GET`/`DELETE` accept an optional key encoding. `SCAN [prefix] [limit] [after-base64] [prefix-encoding]` uses an exclusive base64 cursor. Encodings default to `text`; use `json`, `hex`, or standard padded `base64` as needed. Use double-quoted JSON strings for spaces and escapes; `SET empty ""` stores an empty value. Single quotes, shell syntax, and executable code are not supported. `DELETE` and `COMPACT` ask for confirmation. `CLEAR` clears output only. History is page-local, capped at 100 commands and 256 Ki characters, with ↑/↓ navigation and Ctrl+L to clear output. Large command/output displays are explicitly truncated; use Explorer for full values.
+
+## HTTP API
+
+All responses use `{"data": ...}` or `{"error":{"code":"...","message":"..."}}`. POST requests require a single UTF-8 JSON object and `Content-Type: application/json`, at most 3 MiB. Unknown fields, malformed Unicode escapes, invalid encodings, and oversize decoded entries are rejected. Text requiring large JSON escapes can use base64 instead.
+
+A byte field is `{"encoding":"text|json|hex|base64","data":"..."}`. Returned keys and values always use base64; lengths count decoded bytes. Binary keys go in request bodies rather than URL paths.
+
+| Method | Path | Request / response |
+| --- | --- | --- |
+| GET | `/api/stats` | Live keys, logical payload bytes, active log bytes |
+| POST | `/api/read` | `key`; full record or 404 |
+| POST | `/api/write` | `key`, `value`, `mode`: `create`, `replace`, or `upsert`; 201 new / 200 replaced |
+| POST | `/api/delete` | `key`, `confirm:true`; 404 if absent |
+| POST | `/api/scan` | Optional `prefix`, `after`, `limit`; records and `next_after` |
+| POST | `/api/log` | `offset`, `limit`; records and `next_offset` (-1 at end) |
+| POST | `/api/compact` | `confirm:true`; before/after stats, reclaimed bytes, duration, verification digest |
+| POST | `/api/console` | `command`, optional `confirm`; same operations and database |
+| POST | `/api/samples` | `dataset`: `game`, `settings`, `commerce`, `tasks`; `confirm:true` |
+| POST | `/api/recovery` | `{}`; isolated controlled fixture results |
+
+Scan pages default to 20, maximum 20. A 2 MiB raw-key budget may shorten a page; list values are previews of at most 128 bytes, with original lengths and a `preview` flag. Use `/api/read` for full values. Follow `next_after` until empty. Cursors are not snapshots; refresh physical log offsets after compaction.
 
 ```bash
-go test -run '^$' -bench . -benchtime=100ms -benchmem ./...
+curl http://127.0.0.1:8080/api/stats
+curl http://127.0.0.1:8080/api/write -H 'Content-Type: application/json' \
+  -d '{"key":{"encoding":"text","data":"settings:theme"},"value":{"encoding":"json","data":"\"dark\""},"mode":"create"}'
+curl http://127.0.0.1:8080/api/read -H 'Content-Type: application/json' \
+  -d '{"key":{"encoding":"text","data":"settings:theme"}}'
+curl http://127.0.0.1:8080/api/scan -H 'Content-Type: application/json' \
+  -d '{"prefix":{"encoding":"text","data":"settings:"},"limit":20}'
+curl http://127.0.0.1:8080/api/compact -H 'Content-Type: application/json' \
+  -d '{"confirm":true}'
 ```
 
-Fixtures and cleanup are outside measured regions. Set measures durable overwrites over 1,000 precomputed keys with one sync per write, at 32/256/4,096-byte values. Get reads the in-memory map and copies the result. Reopen measures Open/index rebuilding at 100 and 10,000 keys. Compaction separates restored stale logs from repeated compaction of an already compacted log. OS caches are not cleared; these are not cold-disk measurements.
+Errors: 400 invalid input, 403 host/origin rejection, 404 missing key/route, 405 wrong method, 409 collision/confirmation/busy, 413 request or inspection limit, 415 content type, 500 storage error, 503 unusable handle. After an uncertain operation, restart and inspect state before retrying.
 
-One short local run on Apple M3, macOS 27.2 arm64, Go 1.27.3 using the command above measured:
+Studio binds to loopback by default, rejects non-loopback hostnames and cross-origin browser requests, and embeds only its static assets. It has no arbitrary filesystem or shell endpoint. These protections are **not authentication**; do not expose this administration interface publicly.
 
-| Workload | Time/op | Bytes/op | Allocs/op |
-| --- | ---: | ---: | ---: |
-| Set, 256-byte value | 2.529 ms | 592 | 3 |
-| Get, 1,000 keys, 256-byte value | 69.86 ns | 256 | 1 |
-| Reopen, 10,000 keys, 256-byte value | 22.84 ms | 7,410,355 | 40,102 |
-| Compact stale log, 1,000 original keys, 256-byte values | 14.98 ms | 255,384 | 785 |
-| Compact already compacted log, same live contents | 16.52 ms | 255,576 | 785 |
+## Recovery and compaction
 
-The stale fixture writes each key twice and deletes every fourth key, leaving 750 live keys. Short runs vary with the filesystem and other activity; the ordering of the two compaction times is not evidence that stale logs are faster.
+Normal restart replays the validated log. An incomplete final header or payload is repaired before accepting writes. A checksum failure, impossible length, unsupported version, or other malformed record fails explicitly with its offset. Failed Open releases resources and locks.
 
-## Remaining tradeoffs
+New records use v2: CRC32 IEEE over metadata/payload plus a separate header CRC checked before allocating the payload. V1 remains readable with its original payload-only protection. Compaction upgrades live records to v2. **Do not use v1-only binaries after v2 writes.**
 
-- All live data must fit in RAM; startup replays the entire active log.
-- A single mutex means writes, reads, scans, and compaction block each other.
-- Per-write sync favors a simple durability contract over throughput.
-- The demo uses a mutation mutex for check/write sequences; edits are last-writer-wins, without version checks.
-- No transactions, replication, authentication, Windows support, or network-filesystem guarantees.
-- File and directory sync assumptions are not proof against every hardware or power-loss failure.
+Compaction writes/syncs a new log of sorted live entries, persists a backup rename, installs/syncs the new active name, reopens it, and removes the backup. Interrupted startup chooses the active file when present, otherwise restores the backup; it never promotes a temporary file or silently falls back from a corrupt active log. Studio excludes concurrent mutations from its before/after measurement and checks every live value with reads and a length-framed SHA-256 digest. That verification checks current accessibility, not a fresh disk replay; reopening is covered by tests. Legacy header upgrades can make a small log larger, producing negative reclaimed bytes.
 
-See [DESIGN.md](DESIGN.md) for the format and ordering argument, and [WALKTHROUGH.md](WALKTHROUGH.md) for a short interview explanation. Original staged commits through `94c8b65` have reconstructed February 2026 timestamps; later commits retain their actual dates. Existing history has not been rewritten.
+Three different demonstrations are kept distinct:
+
+1. **Normal restart:** stop/start Studio with the same directory.
+2. **Controlled truncated-tail fixture:** Architecture → Run recovery fixture, or `make recovery-demo`; only a temporary database is modified.
+3. **Actual process crash:** `go test -run TestAcknowledgedWriteSurvivesProcessKill -v .` kills a subprocess after an acknowledged write, reopens, verifies binary values/deletes/updates, writes again, compacts, and reopens.
+
+None establishes universal power-loss durability. The contract assumes a local filesystem and hardware that honor file/directory sync and individual atomic renames.
+
+## Test and benchmark
+
+```bash
+make test
+make test-race
+make vet
+make build
+make recovery-demo
+make bench
+
+# Optional frontend development checks (Node 22+, no npm packages):
+make test-ui
+```
+
+The suite covers corruption, every truncation boundary, injected write/sync/rename/cleanup failures, locks, binary data, copy isolation, concurrency, pagination, HTTP validation and live connections, compaction, process crashes, shutdown, and reopening. Four fuzz targets exercise headers, records, recovery, and command parsing. CI targets the actual default branch `master` (also accepts `main`) on Linux and macOS. Local checks passed; a new hosted CI run is not claimed before these commits are pushed.
+
+[Benchmark methodology and measured results](docs/BENCHMARKS.md) include sequential writes, updates, random reads, deletes, prefix scans, mixed workloads, recovery, and compaction. A short Apple M3 run measured 2.51 ms per durable 256-byte update, 68.3 ns per random in-memory read, 14.0 ms to reopen 10,000 256-byte values, and 13.0 ms to compact the stale fixture. These are local measurements, not production throughput promises.
+
+## Limits worth understanding
+
+All live data must fit in RAM. Startup replays the whole log. One mutex serializes reads, writes, inspection, and compaction. Prefix scans are O(N log L) in the worst case for page limit L; they do not seek through an ordered persistent index. Per-write sync limits throughput. Studio's full compaction verification uses repeated scans and can be expensive for large databases. There are no transactions, replication, SQL, encryption, authentication, Windows support, or network-filesystem guarantees. An unresponsive filesystem can delay shutdown even after HTTP connections close.
+
+See [DESIGN.md](DESIGN.md), [the demonstration walkthrough](WALKTHROUGH.md), and [verification notes](docs/VERIFICATION.md). New implementation commits use their actual author and committer timestamps; existing history is preserved.

@@ -26,7 +26,8 @@ expect_value() {
 }
 
 "$cli" -dir "$db_dir" -cmd set -key original -value preserved
-# A genuine partial magic/header prefix, not arbitrary corruption.
+# Controlled truncated-tail fixture after a normal close, not a process crash.
+# A valid partial magic/header prefix, not arbitrary corruption.
 printf 'EMB' >> "$db_dir/emberkv.log"
 expect_value original preserved
 "$cli" -dir "$db_dir" -cmd set -key after-recovery -value durable
@@ -35,4 +36,4 @@ expect_value original preserved
 expect_value after-recovery durable
 "$cli" -dir "$db_dir" -cmd compact
 expect_value after-recovery durable
-echo "PASS: original data and a new post-recovery write survived repeated reopen and compaction."
+echo "PASS (controlled tail fixture, not power loss): original data and a new post-recovery write survived repeated reopen and compaction."

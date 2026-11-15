@@ -1,31 +1,80 @@
-# A short EmberKV walkthrough
+# A five-minute EmberKV Studio walkthrough
 
-1. **Why append-only updates?** Each set or delete adds a complete record instead of editing an old value in place. Old versions remain until compaction. This makes the write path easy to inspect and gives recovery a sequence of records to validate.
-
-2. **How do reads find data?** Open replays the log into a Go map. Get looks up the key in that map and returns a copy. Every live value is in RAM; fast reads trade memory for simplicity.
-
-3. **When is a write acknowledged?** Only after the full append and file sync succeed. Then the map changes. This assumes the local filesystem and storage device honor sync. If an I/O error occurs, the handle stops serving normal operations; a complete failed write might still appear after reopening.
-
-4. **How does recovery distinguish an incomplete write from corruption?** It tracks the end of the last fully validated record. A consistent partial header or a short payload after a validated header is truncated and synced. Bad metadata, an unsupported version, or a checksum mismatch is a descriptive error, not permission to discard data. A second header checksum lets the decoder validate lengths before trusting them.
-
-5. **Why is compaction careful?** It writes and syncs a fresh log, installs it through separate backup and active renames with directory syncs, then switches the writer handle and cleans up. A filename and an open file descriptor can point to different files during replacement. Any uncertain transition blocks new operations so no acknowledged write can go into the backup by mistake.
-
-6. **What are the remaining tradeoffs?** One owner, one mutex, per-write sync, all live data in RAM, full log replay on startup, sorting for scans, and blocking compaction. These are deliberate limits of a small teaching engine. It has no transactions or replication, and the catalog has no accounts or payments.
-
-## Five-minute demonstration
-
-From the repository root:
+Run `make dev`, keep the terminal running, and open the printed localhost URL. Use a fresh directory for a disposable demonstration:
 
 ```bash
-go build -o emberkv-demo ./cmd/emberkv-demo
-./emberkv-demo -dir ./catalog-data -addr 127.0.0.1:8080
+make dev ADDR=127.0.0.1:8081 DB_DIR="$(mktemp -d)"
 ```
 
-- Open http://127.0.0.1:8080/ and create a product with a price of 2400 cents.
-- Edit it several times. Live data stays roughly stable while the append-only log grows.
-- Add and delete another product. Deletion adds a record; it does not immediately shrink the log.
-- Compact and compare the real before/after file sizes.
-- Stop with Ctrl-C, restart with the same directory, and retrieve the remaining product.
-- In a separate terminal, run `./scripts/recovery-demo.sh`. It proves recovery followed by a new write and another reopen using disposable data.
+The directory created here is not removed automatically. The recovery fixture below manages its own separate temporary directory.
 
-Useful files to show: `db.go` for durability and recovery, `inspect.go` for stats/scanning, `durability_test.go` for failure injection, and `cmd/emberkv-demo/catalog.go` for the application boundary.
+## 1. Show the storage model
+
+Open **Key Explorer**, create `user:1001`, choose JSON, and enter `{"name":"Alex","age":21}`. Read it back. Select hex or base64: these are representations of the same stored bytes, not different database types. Switch back to JSON; the value remains unchanged until explicitly saved.
+
+Create another record with a hex key `ff00` and a hex value `00ff80`. Invalid UTF-8 stays intact. Refresh, open the binary key, and inspect the byte counts. A duplicate create is rejected; editing an existing record clearly says **Replace value**. Copy buttons copy the displayed encoding.
+
+Use **Overview → Optional sample records** to add game, settings, commerce, or task records. Explain the confirmation and `sample:` namespace. Loading the same dataset again fails rather than overwriting keys. Samples are ordinary KV records, not separate databases.
+
+## 2. Connect logical state to physical history
+
+In **Developer Console**, run:
+
+```text
+SET score 10
+SET score 20
+GET score
+DELETE score
+SET score 30
+```
+
+Confirm the delete. Open **Storage Inspector** and refresh. Both earlier values and the tombstone are superseded; the final set is current. A delete at the end of a key's history appears as a latest tombstone. Offsets and lengths come from validated disk records, not a simulated timeline.
+
+Compact with explicit confirmation. Explain the measured before/after bytes and live-data verification. Refresh the log: only current values remain. The operation holds a lock and creates/syncs a new log before installing it. A header upgrade can increase the file size for some legacy databases; compaction is not guaranteed to save space on every call.
+
+## 3. Demonstrate three different recovery cases
+
+- **Normal restart:** stop Studio with Ctrl-C and restart with the same directory. The map is rebuilt from disk.
+- **Incomplete-tail fixture:** Architecture → Run recovery fixture. Read the five actual steps and measured repaired length. It creates its own temporary database and never modifies the active one. It closes normally before adding a deliberately incomplete header.
+- **Actual process crash:** run `go test -run TestAcknowledgedWriteSurvivesProcessKill -v .`. The test waits for a child to acknowledge synced records, kills that child without Close, reopens, checks binary data and tombstones, writes again, compacts, and reopens.
+
+Neither a process kill nor an injected fixture proves power-loss safety. Discuss file sync, directory sync, and filesystem assumptions explicitly.
+
+## 4. Explain the engineering decisions
+
+Walk through `writeRecord` in `db.go`: validate → encode → append/check length → sync → update map. Explain why updating the map before sync would acknowledge uncertain state. Failed writes can survive a restart, so the handle is poisoned rather than pretending a rollback occurred.
+
+`readLogRecord` in `log_reader.go` is shared by recovery and inspection. Lengths and their sum are validated before allocation; the v2 header checksum helps distinguish an incomplete payload from damaged metadata. Unknown versions and checksum failures include the record offset and preserve the log.
+
+`Scan` in `inspect.go` keeps the smallest requested page in a bounded heap. It still visits every map key. This makes memory proportional to page size without maintaining another index on every write. Use the measured before/after results in `docs/BENCHMARKS.md`, including the small increase in allocation count.
+
+The HTTP layer owns one shared database and coordinates compound mutations. The console is a fixed grammar calling the same service methods; no shell is involved. All live values reside in memory, writes sync individually, and one mutex serializes operations. These are deliberate simplifications, not hidden distributed-database features.
+
+## 5. Show evidence, then limits
+
+```bash
+make test
+make test-race
+make vet
+make build
+make test-ui       # optional Node 22+ development check, no npm packages
+make recovery-demo
+make bench
+```
+
+Describe measured read performance as an in-memory lookup plus copy. Describe mutation performance as a durable append with sync. Do not compare those as equivalent workloads. Point out no transactions, replication, authentication, or automatic background compaction. The database must fit in memory, and long compaction/inspection operations block other engine operations.
+
+## Manual browser acceptance checklist
+
+This list is a reproducible procedure, not a claim that every step was automated:
+
+1. Empty database: meaningful empty state and zero real statistics.
+2. Create text/JSON/hex/base64 data; exact lookup; update; cancel/confirm delete.
+3. Confirm JSON formatting preserves `9007199254740993` and does not alter stored bytes without Save.
+4. Create more than 20 keys; page forward/back; filter prefix; refresh after deletion.
+5. Load samples twice; observe collision without overwrite.
+6. Run the console sequence, use ↑/↓ and Ctrl+L, and inspect results in Explorer after refresh.
+7. Inspect actual log history; cancel/confirm compaction; verify before/after and read values again.
+8. Run recovery fixture; active DB statistics remain unchanged.
+9. Check keyboard focus, dialog cancel/Escape, narrow viewport stacking, and long/binary keys.
+10. Stop the server; refresh to see a connection error. Restart with the same directory and verify persistence.
