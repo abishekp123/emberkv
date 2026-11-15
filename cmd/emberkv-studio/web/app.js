@@ -10,6 +10,7 @@ const state = {
   prefix: { encoding: "text", data: "" },
   logNext: -1,
   logOffset: 0,
+  logVersion: 0,
   history: [],
   historyIndex: 0,
   draft: "",
@@ -162,11 +163,21 @@ function cell(row, text, className) {
 async function loadKeys() {
   const version = ++state.listVersion;
   $("key-count").textContent = "Loading…";
-  const page = await api("scan", {
-    prefix: state.prefix,
-    after: state.cursor,
-    limit: 20,
-  });
+  let page;
+  try {
+    page = await api("scan", {
+      prefix: state.prefix,
+      after: state.cursor,
+      limit: 20,
+    });
+  } catch (error) {
+    if (version !== state.listVersion) return;
+    $("key-count").textContent =
+      "Refresh failed · displayed records may be stale";
+    state.next = "";
+    $("keys-next").disabled = true;
+    throw error;
+  }
   if (version !== state.listVersion) return;
   state.next = page.next_after;
   $("key-rows").replaceChildren();
@@ -371,9 +382,21 @@ async function deleteRecord() {
   updateEditorMode();
 }
 async function loadLog(offset = 0) {
+  const version = ++state.logVersion;
   state.logOffset = offset;
   $("log-position").textContent = "Reading and validating log…";
-  const page = await api("log", { offset, limit: 20 });
+  let page;
+  try {
+    page = await api("log", { offset, limit: 20 });
+  } catch (error) {
+    if (version !== state.logVersion) return;
+    $("log-position").textContent =
+      "Refresh failed · displayed records may be stale";
+    state.logNext = -1;
+    $("log-next").disabled = true;
+    throw error;
+  }
+  if (version !== state.logVersion) return;
   $("log-rows").replaceChildren();
   state.logNext = page.next_offset;
   for (const record of page.records) {

@@ -12,7 +12,7 @@ Executed during the November 14, 2026 implementation:
 - `make recovery-demo` passed the disposable truncated-tail/reopen/compaction fixture.
 - `go test -cover ./...` measured 91.3% engine, 93.5% CLI, and 83.6% Studio statement coverage.
 - `make dev` started successfully at `http://127.0.0.1:8080/` with the default `./studio-data` directory; a real HTTP statistics request succeeded.
-- `node --test scripts/frontend-test.cjs` passed six tests: every byte / large binary round trips, UTF-8/BOM/surrogate handling, invalid encodings, and precision-preserving JSON formatting/application syntax, and two delayed-response editor-state regressions.
+- `node --test scripts/frontend-test.cjs` passed seven tests: every byte / large binary round trips, UTF-8/BOM/surrogate handling, invalid encodings, and precision-preserving JSON formatting/application syntax, two delayed-response editor-state regressions, and failed-refresh states.
 - Four fuzz targets passed with 10 seconds and two workers each: FuzzParseHeader, FuzzRecordRoundTrip, FuzzRecovery, FuzzConsoleTokens. The recovery and console runs took roughly 11 seconds including shutdown.
 - Full benchmarks ran with `-benchtime=100ms -benchmem`; scan comparisons ran three times at 300 ms before and after optimization. See [BENCHMARKS.md](BENCHMARKS.md).
 - Live HTTP tests used actual localhost connections to create/read binary records, serve embedded assets, close/reopen, and verify persistence. Lifecycle tests cover shutdown and port conflicts without leaking the DB lock.

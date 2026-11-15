@@ -100,7 +100,7 @@ function controller() {
   assert(end > 0);
   vm.runInContext(source.slice(0, end), context);
   vm.runInContext(
-    "loadKeys = async () => {}; refreshStats = async () => {};",
+    "originalLoadKeys = loadKeys; loadKeys = async () => {}; refreshStats = async () => {};",
     context,
   );
   return { context, get, run: (code) => vm.runInContext(code, context) };
@@ -154,4 +154,17 @@ test("late deletion acknowledgement does not clear a new editor draft", async ()
   assert.equal(ui.get("record-key").value, "key-b");
   assert.equal(ui.get("record-value").value, "keep me");
   assert.equal(ui.get("delete-record").disabled, true);
+});
+
+test("failed refreshes replace loading state and disable stale next cursors", async () => {
+  const ui = controller();
+  ui.run(
+    'api = async () => { throw new Error("storage unavailable") }; loadKeys = originalLoadKeys',
+  );
+  await assert.rejects(ui.run("loadKeys()"), /storage unavailable/);
+  assert.match(ui.get("key-count").textContent, /Refresh failed/);
+  assert.equal(ui.get("keys-next").disabled, true);
+  await assert.rejects(ui.run("loadLog()"), /storage unavailable/);
+  assert.match(ui.get("log-position").textContent, /Refresh failed/);
+  assert.equal(ui.get("log-next").disabled, true);
 });
