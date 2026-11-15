@@ -466,56 +466,25 @@ func (db *DB) rebuildIndex() error {
 	db.index = make(map[string][]byte)
 	var validEnd int64
 	for {
-		var header [headerSize]byte
-		n, readErr := io.ReadFull(file, header[:legacyHeaderSize])
-		if err := validateHeaderPrefix(header[:n]); err != nil {
-			return fmt.Errorf("%w at offset %d: %w", ErrInvalidRecord, validEnd, err)
+		record, err := readLogRecord(file)
+		if err == io.EOF {
+			return nil
 		}
-		if err := readErr; err != nil {
-			if err == io.EOF {
-				return nil
-			}
-			if err == io.ErrUnexpectedEOF {
-				return db.truncateTail(validEnd)
-			}
-			return fmt.Errorf("read record header: %w", err)
+		if err == io.ErrUnexpectedEOF {
+			return db.truncateTail(validEnd)
 		}
-		recordHeaderSize := legacyHeaderSize
-		if header[4] == versionByte {
-			recordHeaderSize = headerSize
-			if _, err := io.ReadFull(file, header[legacyHeaderSize:]); err != nil {
-				if err == io.EOF || err == io.ErrUnexpectedEOF {
-					return db.truncateTail(validEnd)
-				}
-				return fmt.Errorf("read header checksum: %w", err)
-			}
-		}
-
-		op, keyLen, valueLen, checksum, err := parseHeader(header[:recordHeaderSize])
 		if err != nil {
 			return fmt.Errorf("%w at offset %d: %w", ErrInvalidRecord, validEnd, err)
 		}
-		payloadLen := int(keyLen) + int(valueLen)
-		payload := make([]byte, payloadLen)
-		if _, err := io.ReadFull(file, payload); err != nil {
-			if err == io.EOF || err == io.ErrUnexpectedEOF {
-				return db.truncateTail(validEnd)
-			}
-			return fmt.Errorf("read record payload: %w", err)
-		}
-		if recordChecksum(header[:], payload) != checksum {
-			return fmt.Errorf("%w at offset %d: checksum mismatch", ErrInvalidRecord, validEnd)
-		}
+		op, key, value := record.op, record.key, record.value
 
-		key := payload[:keyLen]
-		value := payload[keyLen:]
 		switch op {
 		case opSet:
 			db.index[string(key)] = append([]byte(nil), value...)
 		case opDelete:
 			delete(db.index, string(key))
 		}
-		validEnd += int64(recordHeaderSize + payloadLen)
+		validEnd += record.size
 	}
 }
 

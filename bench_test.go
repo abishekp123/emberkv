@@ -159,3 +159,24 @@ func BenchmarkCompact(b *testing.B) {
 		})
 	}
 }
+
+// Scan uses a broad prefix to expose sorting costs; fixture setup is untimed.
+func BenchmarkScan(b *testing.B) {
+	for _, count := range []int{1000, 10000} {
+		b.Run(fmt.Sprintf("keys-%d/page-20", count), func(b *testing.B) {
+			dir, _, _ := benchmarkFixture(b, count, 32, false)
+			db, err := Open(dir)
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := db.Scan([]byte("key-"), nil, 20); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

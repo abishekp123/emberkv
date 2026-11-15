@@ -2,6 +2,7 @@ package emberkv
 
 import (
 	"bytes"
+	"container/heap"
 	"errors"
 	"fmt"
 	"sort"
@@ -52,8 +53,8 @@ type Entry struct{ Key, Value []byte }
 // prefix and strictly after after. Empty prefix matches all keys; empty after
 // starts at the beginning. A nonempty after must match prefix but need not exist.
 // Use the last returned key as the next cursor. Pages across mutations are not
-// a transactional snapshot. Sorting matching keys costs O(N + M log M) time
-// and O(M) temporary key references, plus copies of the returned data.
+// a transactional snapshot. A bounded max-heap costs O(N log limit) time and
+// O(limit) key references, without a second persistent index or write overhead.
 func (db *DB) Scan(prefix, after []byte, limit int) ([]Entry, error) {
 	if db == nil {
 		return nil, ErrClosed
@@ -73,13 +74,18 @@ func (db *DB) Scan(prefix, after []byte, limit int) ([]Entry, error) {
 		return nil, ErrInvalidCursor
 	}
 	p, a := string(prefix), string(after)
-	keys := make([]string, 0)
+	keys := make(keyHeap, 0, limit)
 	for key := range db.index {
 		if strings.HasPrefix(key, p) && key > a {
-			keys = append(keys, key)
+			if len(keys) < limit {
+				heap.Push(&keys, key)
+			} else if key < keys[0] {
+				keys[0] = key
+				heap.Fix(&keys, 0)
+			}
 		}
 	}
-	sort.Strings(keys)
+	sort.Strings([]string(keys))
 	if len(keys) > limit {
 		keys = keys[:limit]
 	}
@@ -89,3 +95,12 @@ func (db *DB) Scan(prefix, after []byte, limit int) ([]Entry, error) {
 	}
 	return entries, nil
 }
+
+// The largest selected key stays at the root, ready to evict.
+type keyHeap []string
+
+func (h keyHeap) Len() int           { return len(h) }
+func (h keyHeap) Less(i, j int) bool { return h[i] > h[j] }
+func (h keyHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *keyHeap) Push(x any)        { *h = append(*h, x.(string)) }
+func (h *keyHeap) Pop() any          { a := *h; x := a[len(a)-1]; *h = a[:len(a)-1]; return x }

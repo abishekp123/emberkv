@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"sync"
 	"testing"
 )
@@ -143,5 +145,84 @@ func TestInspectDuringWrites(t *testing.T) {
 	}
 	if _, err := db.Scan(nil, nil, 1); !errors.Is(err, ErrNeedsRecovery) {
 		t.Fatal(err)
+	}
+}
+
+func TestLogInspectionHistory(t *testing.T) {
+	db := openTestDB(t, t.TempDir())
+	setTestValue(t, db, "score", "10")
+	setTestValue(t, db, "score", "20")
+	if err := db.Delete([]byte("score")); err != nil {
+		t.Fatal(err)
+	}
+	page, err := db.InspectLog(0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 2 || page.Records[0].State != "superseded" || page.Records[1].State != "superseded" || page.NextOffset < 0 {
+		t.Fatalf("%+v", page)
+	}
+	tail, err := db.InspectLog(page.NextOffset, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tail.Records) != 1 || tail.Records[0].State != "tombstone" || tail.NextOffset != -1 {
+		t.Fatalf("%+v", tail)
+	}
+	setTestValue(t, db, "score", "30")
+	page, err = db.InspectLog(0, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page.Records[2].State != "superseded" || page.Records[3].State != "current" {
+		t.Fatalf("%+v", page)
+	}
+	if _, err = db.InspectLog(1, 10); !errors.Is(err, ErrLogCursor) {
+		t.Fatal(err)
+	}
+	if err = db.Compact(); err != nil {
+		t.Fatal(err)
+	}
+	page, err = db.InspectLog(0, 100)
+	if err != nil || len(page.Records) != 1 || page.Records[0].State != "current" {
+		t.Fatalf("%+v %v", page, err)
+	}
+	closeTestDB(t, db)
+	if _, err = db.InspectLog(0, 1); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundedScanMatchesSortedReference(t *testing.T) {
+	db := openTestDB(t, t.TempDir())
+	// Non-text keys and reverse insertion exercise heap replacement and byte order.
+	var want []string
+	for i := 255; i >= 0; i-- {
+		k := []byte{0xff, byte(i)}
+		if err := db.Set(k, []byte{}); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, string(k))
+	}
+	sort.Strings(want)
+	for _, limit := range []int{1, 7, 100, 1000} {
+		var got []string
+		var after []byte
+		for {
+			page, err := db.Scan([]byte{0xff}, after, limit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(page) == 0 {
+				break
+			}
+			for _, e := range page {
+				got = append(got, string(e.Key))
+			}
+			after = page[len(page)-1].Key
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("pagination mismatch at limit %d", limit)
+		}
 	}
 }
