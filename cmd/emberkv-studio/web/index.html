@@ -1,53 +1,549 @@
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>EmberKV Studio</title><link rel="stylesheet" href="/style.css"><script defer src="/codec.js"></script><script defer src="/app.js"></script></head>
-<body>
-<a class="skip" href="#main">Skip to workspace</a>
-<aside class="sidebar">
- <a href="#overview" class="brand"><span class="brand-mark">E</span><span>EmberKV <small>STUDIO</small></span></a>
- <div class="workspace-label">LOCAL WORKSPACE</div>
- <nav aria-label="Workspace"><a href="#overview" data-view="overview"><span aria-hidden="true">◫</span> Overview</a><a href="#explorer" data-view="explorer"><span aria-hidden="true">⌘</span> Key Explorer</a><a href="#storage" data-view="storage"><span aria-hidden="true">▤</span> Storage Inspector</a><a href="#console" data-view="console"><span aria-hidden="true">›_</span> Developer Console</a><a href="#learning" data-view="learning"><span aria-hidden="true">◇</span> Architecture</a></nav>
- <div class="sidebar-foot"><span class="status-dot" id="status-dot"></span><span id="connection">Connecting…</span><small>Embedded Go engine<br>Append-only persistence · v2 writes</small></div>
-</aside>
-<div class="workspace">
-<header class="topbar"><div><span class="muted">Workspace</span><span class="slash">/</span><strong id="section-name">Overview</strong></div><span class="local-badge">LOCAL INSTANCE <code id="host"></code></span></header>
-<main id="main" tabindex="-1">
-<div id="notice" role="status" aria-live="polite" hidden><span id="notice-text"></span><button id="dismiss" aria-label="Dismiss message">×</button></div>
-<section id="overview" class="view">
- <div class="section-heading"><div><p class="eyebrow">DATABASE WORKSPACE</p><h1>Overview</h1><p class="muted">Persistent bytes. One local database. No schema required.</p></div><button id="overview-refresh">Refresh statistics</button></div>
- <div class="metrics"><article><span>Live keys</span><strong id="metric-keys">—</strong><small>Current index entries</small></article><article><span>Logical data</span><strong id="metric-live">—</strong><small>Live key + value bytes</small></article><article><span>Physical log</span><strong id="metric-log">—</strong><small>Active log file only</small></article><article><span>Log overhead + history</span><strong id="metric-extra">—</strong><small>Includes live record headers</small></article></div>
- <div class="two-columns"><article class="panel"><div class="panel-heading"><h2>Work with your data</h2><span class="tag">BINARY SAFE</span></div><p>Keys and values are byte sequences. Store text, JSON, serialized objects, or binary payloads in the same database.</p><div class="example-list"><code>user:1001</code><code>{"name":"Alex","age":21}</code><code>game:player:42</code><code>{"level":18,"coins":750}</code><code>settings:theme</code><code>"dark"</code></div><p class="muted small">Examples above are illustrative; they are not loaded automatically.</p><a class="button primary" href="#explorer">Open Key Explorer <span aria-hidden="true">↗</span></a></article>
- <article class="panel"><div class="panel-heading"><h2>Optional sample records</h2><span class="tag">OPT-IN</span></div><p>Explore four uses of the same engine. Loading adds three records to this active database, under a <code>sample:</code> prefix.</p><label for="dataset">Dataset</label><div class="inline"><select id="dataset"><option value="game">Game save data</option><option value="settings">Application settings</option><option value="commerce">E-commerce data</option><option value="tasks">Task management</option></select><button id="load-samples">Load samples</button></div><p class="muted small">Existing keys are never overwritten. A sample load is a sequence of durable writes, not an atomic transaction.</p></article></div>
- <article class="panel"><div class="panel-heading"><h2>Storage contract</h2><span class="tag">ACTUAL ENGINE BEHAVIOR</span></div><div class="contract"><div><strong>01 <span>Append & sync</span></strong><p>Every mutation appends a checksummed record and syncs before changing the in-memory index.</p></div><div><strong>02 <span>Replay on open</span></strong><p>The log rebuilds the index. Only an incomplete final record is repaired; corruption fails explicitly.</p></div><div><strong>03 <span>Compact live state</span></strong><p>Compaction rewrites current values into a new log and removes historical records and tombstones.</p></div></div></article>
-</section>
-<section id="explorer" class="view" hidden>
- <div class="section-heading"><div><p class="eyebrow">DATA</p><h1>Key Explorer</h1><p class="muted">Inspect and edit arbitrary keys and values.</p></div><button id="new-record" class="primary">+ Create record</button></div>
- <div class="explorer-grid"><article class="panel key-panel"><form id="search-form" class="searchbar"><div class="search-fields"><label for="query">Key or prefix</label><input id="query" placeholder="e.g. user:" autocomplete="off" spellcheck="false"></div><div><label for="query-encoding">Encoding</label><select id="query-encoding"><option>text</option><option>hex</option><option>base64</option></select></div><button type="submit">Filter prefix</button><button type="button" id="exact-search">Exact lookup</button></form>
- <div class="table-toolbar"><span id="key-count" class="muted">Loading records…</span><button id="keys-refresh" class="subtle">↻ Refresh</button></div><div class="table-wrap"><table><thead><tr><th>Key</th><th class="numeric">Key bytes</th><th class="numeric">Value bytes</th></tr></thead><tbody id="key-rows"></tbody></table><div id="keys-empty" class="empty" hidden>No keys match this prefix.<br><span class="muted">Create a record or load optional samples.</span></div></div>
- <div class="pagination"><span class="muted small">Bytewise order · 20 per page</span><div><button id="keys-first">First</button><button id="keys-prev">Previous</button><button id="keys-next">Next →</button></div></div><p class="footnote">Pages reflect current state, not a transaction snapshot. Large keys may reduce page size.</p></article>
- <article class="panel editor"><div class="panel-heading"><h2 id="editor-heading">Create record</h2><span class="tag" id="editor-mode">NEW KEY</span></div><form id="record-form"><div class="label-row"><label for="record-key">Key</label><select id="key-encoding" aria-label="Key encoding"><option>text</option><option>hex</option><option>base64</option></select></div><textarea id="record-key" rows="2" placeholder="user:1001" spellcheck="false" required></textarea><div class="label-row"><label for="record-value">Value</label><select id="value-encoding" aria-label="Value encoding"><option>text</option><option>json</option><option>hex</option><option>base64</option></select></div><textarea id="record-value" rows="12" placeholder="Any value, including an empty value" spellcheck="false"></textarea><div class="inline small"><button type="button" id="format-json" class="subtle">Format JSON</button><span id="record-sizes" class="muted">Combined key + value limit: 1 MiB</span></div><p id="edit-warning" class="note" hidden>Saving replaces the entire stored value. There is no version history restore or concurrent-edit protection.</p><p id="validation" class="validation" role="alert" hidden></p><div class="editor-actions"><button type="submit" class="primary" id="save-record">Create record</button><button type="button" id="delete-record" class="danger" disabled>Delete</button><button type="button" id="clear-validation" class="subtle">Clear messages</button></div></form><div class="copy-row"><button id="copy-key">Copy key</button><button id="copy-value">Copy value</button><span class="muted small">Copies displayed encoding</span></div><details><summary>Readable JSON inspector</summary><pre id="json-inspector">Select a JSON value to inspect it.</pre><p class="muted small">Formatting here does not alter stored bytes.</p></details></article></div>
-</section>
-<section id="storage" class="view" hidden>
- <div class="section-heading"><div><p class="eyebrow">PERSISTENCE</p><h1>Storage Inspector</h1><p class="muted">Validated records read directly from the active append-only log.</p></div><div class="inline"><button id="log-refresh">Refresh log</button><button id="compact" class="primary">Compact database</button></div></div>
- <div class="storage-summary panel"><div><span class="muted">Physical log</span><strong id="storage-physical">—</strong></div><div><span class="muted">Logical data</span><strong id="storage-logical">—</strong></div><p>Updates append new records. Deletes append tombstones. Historical bytes remain until compaction. The gap includes record headers and is not all reclaimable.</p></div>
- <div id="compaction-result" class="result panel" hidden></div>
- <article class="panel"><div class="panel-heading"><h2>Physical record sequence</h2><span class="tag">REAL DISK RECORDS</span></div><div class="legend"><span><i class="current"></i>Current value</span><span><i class="superseded"></i>Superseded record</span><span><i class="tombstone"></i>Latest tombstone</span></div><div class="table-wrap"><table><thead><tr><th>Offset / bytes</th><th>Operation</th><th>Key preview</th><th>Value preview</th><th>State</th></tr></thead><tbody id="log-rows"></tbody></table><div class="empty" id="log-empty" hidden>The log is empty.</div></div><div class="pagination"><span class="muted small" id="log-position">Offset 0</span><button id="log-next">Next records →</button></div><p class="footnote">Key previews: 64 bytes. Value previews: 128 bytes. Full sizes remain visible. Each inspection scans the log under the engine lock, up to 64 MiB. Refresh after compaction; offsets can change.</p></article>
- <article class="panel"><h2>Try an append sequence</h2><p>In the <a href="#console">Developer Console</a>, run <code>SET score 10</code>, <code>SET score 20</code>, <code>DELETE score</code>, then <code>SET score 30</code>. Refresh this log to see every record. Compact to keep only the latest live value.</p><p class="muted small">These commands modify your active database. No examples run automatically.</p></article>
-</section>
-<section id="console" class="view" hidden>
- <div class="section-heading"><div><p class="eyebrow">OPERATIONS</p><h1>Developer Console</h1><p class="muted">A small command grammar connected to this same database.</p></div><button id="console-clear">Clear output</button></div>
- <article class="terminal panel"><div class="terminal-bar"><span class="status-dot"></span>emberkv · local command session<span class="muted">↑ ↓ history · Ctrl+L clear</span></div><div id="console-output" role="log" aria-live="polite"><div class="console-entry"><pre>EmberKV Studio
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>EmberKV Studio</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script defer src="/codec.js"></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to workspace</a>
+    <aside class="sidebar">
+      <a href="#overview" class="brand"
+        ><span class="brand-mark">E</span
+        ><span>EmberKV <small>STUDIO</small></span></a
+      >
+      <div class="workspace-label">LOCAL WORKSPACE</div>
+      <nav aria-label="Workspace">
+        <a href="#overview" data-view="overview"
+          ><span aria-hidden="true">◫</span> Overview</a
+        ><a href="#explorer" data-view="explorer"
+          ><span aria-hidden="true">⌘</span> Key Explorer</a
+        ><a href="#storage" data-view="storage"
+          ><span aria-hidden="true">▤</span> Storage Inspector</a
+        ><a href="#console" data-view="console"
+          ><span aria-hidden="true">›_</span> Developer Console</a
+        ><a href="#learning" data-view="learning"
+          ><span aria-hidden="true">◇</span> Architecture</a
+        >
+      </nav>
+      <div class="sidebar-foot">
+        <span class="status-dot" id="status-dot"></span
+        ><span id="connection">Connecting…</span
+        ><small
+          >Embedded Go engine<br />Append-only persistence · v2 writes</small
+        >
+      </div>
+    </aside>
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <span class="muted">Workspace</span><span class="slash">/</span
+          ><strong id="section-name">Overview</strong>
+        </div>
+        <span class="local-badge">LOCAL INSTANCE <code id="host"></code></span>
+      </header>
+      <main id="main" tabindex="-1">
+        <div id="notice" role="status" aria-live="polite" hidden>
+          <span id="notice-text"></span
+          ><button id="dismiss" aria-label="Dismiss message">×</button>
+        </div>
+        <section id="overview" class="view">
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">DATABASE WORKSPACE</p>
+              <h1>Overview</h1>
+              <p class="muted">
+                Persistent bytes. One local database. No schema required.
+              </p>
+            </div>
+            <button id="overview-refresh">Refresh statistics</button>
+          </div>
+          <div class="metrics">
+            <article>
+              <span>Live keys</span><strong id="metric-keys">—</strong
+              ><small>Current index entries</small>
+            </article>
+            <article>
+              <span>Logical data</span><strong id="metric-live">—</strong
+              ><small>Live key + value bytes</small>
+            </article>
+            <article>
+              <span>Physical log</span><strong id="metric-log">—</strong
+              ><small>Active log file only</small>
+            </article>
+            <article>
+              <span>Log overhead + history</span
+              ><strong id="metric-extra">—</strong
+              ><small>Includes live record headers</small>
+            </article>
+          </div>
+          <div class="two-columns">
+            <article class="panel">
+              <div class="panel-heading">
+                <h2>Work with your data</h2>
+                <span class="tag">BINARY SAFE</span>
+              </div>
+              <p>
+                Keys and values are byte sequences. Store text, JSON, serialized
+                objects, or binary payloads in the same database.
+              </p>
+              <div class="example-list">
+                <code>user:1001</code><code>{"name":"Alex","age":21}</code
+                ><code>game:player:42</code><code>{"level":18,"coins":750}</code
+                ><code>settings:theme</code><code>"dark"</code>
+              </div>
+              <p class="muted small">
+                Examples above are illustrative; they are not loaded
+                automatically.
+              </p>
+              <a class="button primary" href="#explorer"
+                >Open Key Explorer <span aria-hidden="true">↗</span></a
+              >
+            </article>
+            <article class="panel">
+              <div class="panel-heading">
+                <h2>Optional sample records</h2>
+                <span class="tag">OPT-IN</span>
+              </div>
+              <p>
+                Explore four uses of the same engine. Loading adds three records
+                to this active database, under a <code>sample:</code> prefix.
+              </p>
+              <label for="dataset">Dataset</label>
+              <div class="inline">
+                <select id="dataset">
+                  <option value="game">Game save data</option>
+                  <option value="settings">Application settings</option>
+                  <option value="commerce">E-commerce data</option>
+                  <option value="tasks">Task management</option></select
+                ><button id="load-samples">Load samples</button>
+              </div>
+              <p class="muted small">
+                Existing keys are never overwritten. A sample load is a sequence
+                of durable writes, not an atomic transaction.
+              </p>
+            </article>
+          </div>
+          <article class="panel">
+            <div class="panel-heading">
+              <h2>Storage contract</h2>
+              <span class="tag">ACTUAL ENGINE BEHAVIOR</span>
+            </div>
+            <div class="contract">
+              <div>
+                <strong>01 <span>Append & sync</span></strong>
+                <p>
+                  Every mutation appends a checksummed record and syncs before
+                  changing the in-memory index.
+                </p>
+              </div>
+              <div>
+                <strong>02 <span>Replay on open</span></strong>
+                <p>
+                  The log rebuilds the index. Only an incomplete final record is
+                  repaired; corruption fails explicitly.
+                </p>
+              </div>
+              <div>
+                <strong>03 <span>Compact live state</span></strong>
+                <p>
+                  Compaction rewrites current values into a new log and removes
+                  historical records and tombstones.
+                </p>
+              </div>
+            </div>
+          </article>
+        </section>
+        <section id="explorer" class="view" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">DATA</p>
+              <h1>Key Explorer</h1>
+              <p class="muted">Inspect and edit arbitrary keys and values.</p>
+            </div>
+            <button id="new-record" class="primary">+ Create record</button>
+          </div>
+          <div class="explorer-grid">
+            <article class="panel key-panel">
+              <form id="search-form" class="searchbar">
+                <div class="search-fields">
+                  <label for="query">Key or prefix</label
+                  ><input
+                    id="query"
+                    placeholder="e.g. user:"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                </div>
+                <div>
+                  <label for="query-encoding">Encoding</label
+                  ><select id="query-encoding">
+                    <option>text</option>
+                    <option>hex</option>
+                    <option>base64</option>
+                  </select>
+                </div>
+                <button type="submit">Filter prefix</button
+                ><button type="button" id="exact-search">Exact lookup</button>
+              </form>
+              <div class="table-toolbar">
+                <span id="key-count" class="muted">Loading records…</span
+                ><button id="keys-refresh" class="subtle">↻ Refresh</button>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Key</th>
+                      <th class="numeric">Key bytes</th>
+                      <th class="numeric">Value bytes</th>
+                    </tr>
+                  </thead>
+                  <tbody id="key-rows"></tbody>
+                </table>
+                <div id="keys-empty" class="empty" hidden>
+                  No keys match this prefix.<br /><span class="muted"
+                    >Create a record or load optional samples.</span
+                  >
+                </div>
+              </div>
+              <div class="pagination">
+                <span class="muted small">Bytewise order · 20 per page</span>
+                <div>
+                  <button id="keys-first">First</button
+                  ><button id="keys-prev">Previous</button
+                  ><button id="keys-next">Next →</button>
+                </div>
+              </div>
+              <p class="footnote">
+                Pages reflect current state, not a transaction snapshot. Large
+                keys may reduce page size.
+              </p>
+            </article>
+            <article class="panel editor">
+              <div class="panel-heading">
+                <h2 id="editor-heading">Create record</h2>
+                <span class="tag" id="editor-mode">NEW KEY</span>
+              </div>
+              <form id="record-form">
+                <div class="label-row">
+                  <label for="record-key">Key</label
+                  ><select id="key-encoding" aria-label="Key encoding">
+                    <option>text</option>
+                    <option>hex</option>
+                    <option>base64</option>
+                  </select>
+                </div>
+                <textarea
+                  id="record-key"
+                  rows="2"
+                  placeholder="user:1001"
+                  spellcheck="false"
+                  required
+                ></textarea>
+                <div class="label-row">
+                  <label for="record-value">Value</label
+                  ><select id="value-encoding" aria-label="Value encoding">
+                    <option>text</option>
+                    <option>json</option>
+                    <option>hex</option>
+                    <option>base64</option>
+                  </select>
+                </div>
+                <textarea
+                  id="record-value"
+                  rows="12"
+                  placeholder="Any value, including an empty value"
+                  spellcheck="false"
+                ></textarea>
+                <div class="inline small">
+                  <button type="button" id="format-json" class="subtle">
+                    Format JSON</button
+                  ><span id="record-sizes" class="muted"
+                    >Combined key + value limit: 1 MiB</span
+                  >
+                </div>
+                <p id="edit-warning" class="note" hidden>
+                  Saving replaces the entire stored value. There is no version
+                  history restore or concurrent-edit protection.
+                </p>
+                <p id="validation" class="validation" role="alert" hidden></p>
+                <div class="editor-actions">
+                  <button type="submit" class="primary" id="save-record">
+                    Create record</button
+                  ><button
+                    type="button"
+                    id="delete-record"
+                    class="danger"
+                    disabled
+                  >
+                    Delete</button
+                  ><button type="button" id="clear-validation" class="subtle">
+                    Clear messages
+                  </button>
+                </div>
+              </form>
+              <div class="copy-row">
+                <button id="copy-key">Copy key</button
+                ><button id="copy-value">Copy value</button
+                ><span class="muted small">Copies displayed encoding</span>
+              </div>
+              <details>
+                <summary>Readable JSON inspector</summary>
+                <pre id="json-inspector">
+Select a JSON value to inspect it.</pre
+                >
+                <p class="muted small">
+                  Formatting here does not alter stored bytes.
+                </p>
+              </details>
+            </article>
+          </div>
+        </section>
+        <section id="storage" class="view" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">PERSISTENCE</p>
+              <h1>Storage Inspector</h1>
+              <p class="muted">
+                Validated records read directly from the active append-only log.
+              </p>
+            </div>
+            <div class="inline">
+              <button id="log-refresh">Refresh log</button
+              ><button id="compact" class="primary">Compact database</button>
+            </div>
+          </div>
+          <div class="storage-summary panel">
+            <div>
+              <span class="muted">Physical log</span
+              ><strong id="storage-physical">—</strong>
+            </div>
+            <div>
+              <span class="muted">Logical data</span
+              ><strong id="storage-logical">—</strong>
+            </div>
+            <p>
+              Updates append new records. Deletes append tombstones. Historical
+              bytes remain until compaction. The gap includes record headers and
+              is not all reclaimable.
+            </p>
+          </div>
+          <div id="compaction-result" class="result panel" hidden></div>
+          <article class="panel">
+            <div class="panel-heading">
+              <h2>Physical record sequence</h2>
+              <span class="tag">REAL DISK RECORDS</span>
+            </div>
+            <div class="legend">
+              <span><i class="current"></i>Current value</span
+              ><span><i class="superseded"></i>Superseded record</span
+              ><span><i class="tombstone"></i>Latest tombstone</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Offset / bytes</th>
+                    <th>Operation</th>
+                    <th>Key preview</th>
+                    <th>Value preview</th>
+                    <th>State</th>
+                  </tr>
+                </thead>
+                <tbody id="log-rows"></tbody>
+              </table>
+              <div class="empty" id="log-empty" hidden>The log is empty.</div>
+            </div>
+            <div class="pagination">
+              <span class="muted small" id="log-position">Offset 0</span
+              ><button id="log-next">Next records →</button>
+            </div>
+            <p class="footnote">
+              Key previews: 64 bytes. Value previews: 128 bytes. Full sizes
+              remain visible. Each inspection scans the log under the engine
+              lock, up to 64 MiB. Refresh after compaction; offsets can change.
+            </p>
+          </article>
+          <article class="panel">
+            <h2>Try an append sequence</h2>
+            <p>
+              In the <a href="#console">Developer Console</a>, run
+              <code>SET score 10</code>, <code>SET score 20</code>,
+              <code>DELETE score</code>, then <code>SET score 30</code>. Refresh
+              this log to see every record. Compact to keep only the latest live
+              value.
+            </p>
+            <p class="muted small">
+              These commands modify your active database. No examples run
+              automatically.
+            </p>
+          </article>
+        </section>
+        <section id="console" class="view" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">OPERATIONS</p>
+              <h1>Developer Console</h1>
+              <p class="muted">
+                A small command grammar connected to this same database.
+              </p>
+            </div>
+            <button id="console-clear">Clear output</button>
+          </div>
+          <article class="terminal panel">
+            <div class="terminal-bar">
+              <span class="status-dot"></span>emberkv · local command
+              session<span class="muted">↑ ↓ history · Ctrl+L clear</span>
+            </div>
+            <div id="console-output" role="log" aria-live="polite">
+              <div class="console-entry">
+                <pre>
+EmberKV Studio
 Type HELP for commands and encoding examples.
-SET replaces existing values. DELETE and COMPACT ask for confirmation.</pre></div></div><form id="console-form"><label for="command-input" aria-label="Command">❯</label><input id="command-input" placeholder="GET user:1001" spellcheck="false" autocomplete="off"><button type="submit" class="primary">Run</button></form></article>
- <details class="panel" open><summary>Command reference</summary><pre id="command-help"></pre></details>
-</section>
-<section id="learning" class="view" hidden>
- <div class="section-heading"><div><p class="eyebrow">ENGINEERING</p><h1>Architecture & recovery</h1><p class="muted">A compact storage engine with explicit durability boundaries.</p></div></div>
- <article class="panel"><div class="panel-heading"><h2>From request to durable record</h2><span class="tag">NO EXTERNAL DATABASE</span></div><div class="pipeline"><div><strong>Studio / CLI</strong><small>Encoded bytes</small></div><span>→</span><div><strong>DB mutex</strong><small>Validate & serialize</small></div><span>→</span><div><strong>Append + fsync</strong><small>Checksummed log</small></div><span>→</span><div><strong>Map update</strong><small>Copied read results</small></div></div><p class="muted">A successful mutation returns after the required sync. An uncertain write or sync failure makes the handle unusable until close and reopen. Failed writes can still appear after recovery.</p></article>
- <div class="two-columns"><article class="panel"><h2>Version 2 record layout</h2><div class="format-strip"><span>EMBK <small>4 B</small></span><span>Version + op <small>2 B</small></span><span>Reserved <small>2 B</small></span><span>Lengths <small>8 B</small></span><span>CRCs <small>8 B</small></span></div><p><code>24-byte header → key bytes → value bytes</code></p><p>Little-endian lengths. CRC32 checks the header before allocation and checks metadata plus payload before replay. Version 1 logs remain readable; new writes and compaction use version 2.</p><p class="note">Do not use older v1-only binaries after v2 writes. CRCs detect accidental corruption; they are not cryptographic protection.</p></article><article class="panel"><h2>Deliberate tradeoffs</h2><ul><li>All live keys and values reside in memory.</li><li>One mutex serializes operations and compaction.</li><li>Prefix scans visit the map and retain a bounded page heap.</li><li>No transactions, replication, authentication, or encryption.</li><li>Local filesystems on macOS / Linux; one process owns a database.</li></ul><p class="muted">The interface is intended for localhost development and learning, not public database administration.</p></article></div>
- <article class="panel"><div class="panel-heading"><h2>Recovery sandbox</h2><span class="tag">ISOLATED TEMPORARY DATABASE</span></div><p>Run a deterministic truncated-tail fixture. It commits binary data, closes normally, appends an incomplete header, reopens to repair the tail, writes another key, and verifies both values after another reopen.</p><p class="note">This fixture is not an actual crash or power failure. The test suite separately kills a subprocess after an acknowledged write. Neither proves hardware power-loss durability. Your active database is never modified by this demonstration.</p><button id="run-recovery" class="primary">Run recovery fixture</button><div id="recovery-output" hidden></div></article>
-</section>
-</main><footer>EmberKV Studio <span>Local storage engine · no external services</span></footer>
-</div>
-<dialog id="confirm-dialog" aria-labelledby="confirm-title"><form method="dialog"><h2 id="confirm-title">Confirm operation</h2><p id="confirm-message"></p><div class="dialog-actions"><button value="cancel">Cancel</button><button value="confirm" class="primary" id="confirm-accept">Confirm</button></div></form></dialog>
-</body></html>
+SET replaces existing values. DELETE and COMPACT ask for confirmation.</pre
+                >
+              </div>
+            </div>
+            <form id="console-form">
+              <label for="command-input" aria-label="Command">❯</label
+              ><input
+                id="command-input"
+                placeholder="GET user:1001"
+                spellcheck="false"
+                autocomplete="off"
+              /><button type="submit" class="primary">Run</button>
+            </form>
+          </article>
+          <details class="panel" open>
+            <summary>Command reference</summary>
+            <pre id="command-help"></pre>
+          </details>
+        </section>
+        <section id="learning" class="view" hidden>
+          <div class="section-heading">
+            <div>
+              <p class="eyebrow">ENGINEERING</p>
+              <h1>Architecture & recovery</h1>
+              <p class="muted">
+                A compact storage engine with explicit durability boundaries.
+              </p>
+            </div>
+          </div>
+          <article class="panel">
+            <div class="panel-heading">
+              <h2>From request to durable record</h2>
+              <span class="tag">NO EXTERNAL DATABASE</span>
+            </div>
+            <div class="pipeline">
+              <div>
+                <strong>Studio / CLI</strong><small>Encoded bytes</small>
+              </div>
+              <span>→</span>
+              <div>
+                <strong>DB mutex</strong><small>Validate & serialize</small>
+              </div>
+              <span>→</span>
+              <div>
+                <strong>Append + fsync</strong><small>Checksummed log</small>
+              </div>
+              <span>→</span>
+              <div>
+                <strong>Map update</strong><small>Copied read results</small>
+              </div>
+            </div>
+            <p class="muted">
+              A successful mutation returns after the required sync. An
+              uncertain write or sync failure makes the handle unusable until
+              close and reopen. Failed writes can still appear after recovery.
+            </p>
+          </article>
+          <div class="two-columns">
+            <article class="panel">
+              <h2>Version 2 record layout</h2>
+              <div class="format-strip">
+                <span>EMBK <small>4 B</small></span
+                ><span>Version + op <small>2 B</small></span
+                ><span>Reserved <small>2 B</small></span
+                ><span>Lengths <small>8 B</small></span
+                ><span>CRCs <small>8 B</small></span>
+              </div>
+              <p><code>24-byte header → key bytes → value bytes</code></p>
+              <p>
+                Little-endian lengths. CRC32 checks the header before allocation
+                and checks metadata plus payload before replay. Version 1 logs
+                remain readable; new writes and compaction use version 2.
+              </p>
+              <p class="note">
+                Do not use older v1-only binaries after v2 writes. CRCs detect
+                accidental corruption; they are not cryptographic protection.
+              </p>
+            </article>
+            <article class="panel">
+              <h2>Deliberate tradeoffs</h2>
+              <ul>
+                <li>All live keys and values reside in memory.</li>
+                <li>One mutex serializes operations and compaction.</li>
+                <li>
+                  Prefix scans visit the map and retain a bounded page heap.
+                </li>
+                <li>
+                  No transactions, replication, authentication, or encryption.
+                </li>
+                <li>
+                  Local filesystems on macOS / Linux; one process owns a
+                  database.
+                </li>
+              </ul>
+              <p class="muted">
+                The interface is intended for localhost development and
+                learning, not public database administration.
+              </p>
+            </article>
+          </div>
+          <article class="panel">
+            <div class="panel-heading">
+              <h2>Recovery sandbox</h2>
+              <span class="tag">ISOLATED TEMPORARY DATABASE</span>
+            </div>
+            <p>
+              Run a deterministic truncated-tail fixture. It commits binary
+              data, closes normally, appends an incomplete header, reopens to
+              repair the tail, writes another key, and verifies both values
+              after another reopen.
+            </p>
+            <p class="note">
+              This fixture is not an actual crash or power failure. The test
+              suite separately kills a subprocess after an acknowledged write.
+              Neither proves hardware power-loss durability. Your active
+              database is never modified by this demonstration.
+            </p>
+            <button id="run-recovery" class="primary">
+              Run recovery fixture
+            </button>
+            <div id="recovery-output" hidden></div>
+          </article>
+        </section>
+      </main>
+      <footer>
+        EmberKV Studio <span>Local storage engine · no external services</span>
+      </footer>
+    </div>
+    <dialog id="confirm-dialog" aria-labelledby="confirm-title">
+      <form method="dialog">
+        <h2 id="confirm-title">Confirm operation</h2>
+        <p id="confirm-message"></p>
+        <div class="dialog-actions">
+          <button value="cancel">Cancel</button
+          ><button value="confirm" class="primary" id="confirm-accept">
+            Confirm
+          </button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
