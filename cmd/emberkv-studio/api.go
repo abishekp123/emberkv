@@ -16,6 +16,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +51,9 @@ func (b blob) decode() ([]byte, error) {
 	case "hex":
 		data, err = hex.DecodeString(b.Data)
 	case "base64":
+		if strings.ContainsAny(b.Data, "\r\n") {
+			return nil, fmt.Errorf("base64 must not contain whitespace")
+		}
 		data, err = base64.StdEncoding.Strict().DecodeString(b.Data)
 	default:
 		return nil, fmt.Errorf("encoding must be text, json, hex, or base64")
@@ -148,6 +152,9 @@ func readRequest(w http.ResponseWriter, r *http.Request) (request, error) {
 	}
 	if !utf8.Valid(body) || len(bytes.TrimSpace(body)) == 0 || bytes.TrimSpace(body)[0] != '{' {
 		return req, fail(400, "invalid_json", "Send a UTF-8 JSON object.")
+	}
+	if err := validateUnicodeEscapes(body); err != nil {
+		return req, fail(400, "invalid_unicode", err.Error())
 	}
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
@@ -412,4 +419,48 @@ func (s *studio) compact(confirm bool) (any, int, error) {
 		return nil, 0, fmt.Errorf("compaction live data mismatch")
 	}
 	return map[string]any{"before": before, "after": after, "reclaimed_bytes": before.LogBytes - after.LogBytes, "verified": true, "sha256": checked, "duration_ms": time.Since(start).Milliseconds()}, 200, nil
+}
+
+// encoding/json replaces unpaired UTF-16 escapes with U+FFFD. Reject them so
+// the text transport never silently substitutes a different key or value.
+func validateUnicodeEscapes(data []byte) error {
+	inString := false
+	for i := 0; i < len(data); i++ {
+		if data[i] == '"' {
+			inString = !inString
+			continue
+		}
+		if !inString || data[i] != 92 {
+			continue
+		}
+		i++
+		if i >= len(data) {
+			break
+		}
+		if data[i] != 'u' {
+			continue
+		}
+		if i+4 >= len(data) {
+			break
+		}
+		n, err := strconv.ParseUint(string(data[i+1:i+5]), 16, 16)
+		if err != nil {
+			continue
+		}
+		i += 4
+		if n >= 0xdc00 && n <= 0xdfff {
+			return fmt.Errorf("unpaired Unicode surrogate; use hex or base64 for arbitrary bytes")
+		}
+		if n >= 0xd800 && n <= 0xdbff {
+			if i+6 >= len(data) || data[i+1] != 92 || data[i+2] != 'u' {
+				return fmt.Errorf("unpaired Unicode surrogate")
+			}
+			low, err := strconv.ParseUint(string(data[i+3:i+7]), 16, 16)
+			if err != nil || low < 0xdc00 || low > 0xdfff {
+				return fmt.Errorf("unpaired Unicode surrogate")
+			}
+			i += 6
+		}
+	}
+	return nil
 }

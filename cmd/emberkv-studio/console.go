@@ -54,6 +54,9 @@ func tokenize(input string) ([]string, error) {
 			if end >= len(input) {
 				return nil, fmt.Errorf("unterminated quoted argument")
 			}
+			if err := validateUnicodeEscapes([]byte(input[:end+1])); err != nil {
+				return nil, err
+			}
 			var word string
 			if err := json.Unmarshal([]byte(input[:end+1]), &word); err != nil {
 				return nil, fmt.Errorf("invalid JSON string: %w", err)

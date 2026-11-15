@@ -338,3 +338,24 @@ func FuzzConsoleTokens(f *testing.F) {
 		}
 	})
 }
+
+func TestUnicodeTextNeverSilentlyReplaced(t *testing.T) {
+	_, h, _ := testStudio(t)
+	for _, escaped := range []string{`\ud800`, `\udc00`, `\ud800X`, `\ud800\u0041`} {
+		body := `{"key":{"encoding":"text","data":"` + escaped + `"},"value":{"encoding":"text","data":"v"},"mode":"create"}`
+		r := httptest.NewRequest("POST", "http://localhost/api/write", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 400 {
+			t.Fatalf("%s: %d", escaped, w.Code)
+		}
+	}
+	for _, text := range []string{`"\ud83e\udd8a"`, `"\\ud800"`, `"hello"`} {
+		if err := validateUnicodeEscapes([]byte(text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call(t, h, "console", request{Command: `SET "\ud800" value`}, 400)
+	call(t, h, "write", request{Key: blob{"text", "binary"}, Value: blob{"base64", "AA==\n"}, Mode: "create"}, 400)
+}
