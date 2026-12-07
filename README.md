@@ -1,12 +1,20 @@
-# EmberKV · Studio
+# EmberKV
 
-**An embedded, persistent key-value storage engine in Go, with a local developer workbench.** EmberKV owns its storage: an append-only, checksummed log and an in-memory index. Studio makes that engine inspectable through a React and TypeScript workbench served by the Go application. No other database sits underneath it.
+[![CI on master](https://github.com/abishekp123/emberkv/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/abishekp123/emberkv/actions/workflows/ci.yml?query=branch%3Amaster)
 
-Store arbitrary key and value bytes—not just products or JSON. Read the complete format, recovery policy, and failure model in [DESIGN.md](DESIGN.md). This is an educational engineering project, not a claim of production readiness.
+**An embedded key-value storage engine written from scratch in Go, with no underlying database.** EmberKV stores arbitrary bytes in a checksummed append-only log and maintains an in-memory index. Writes sync the log before acknowledgment. Startup replays the log, repairs a structurally valid incomplete tail, and reports corruption with its byte offset. Compaction rewrites live records and reclaims obsolete history. Studio, the bundled React and TypeScript workbench, lets you see these operations against the actual local database.
+
+**8.3× faster prefix scans in the measured workload.** For a 20-entry first page across 10,000 matching keys with 32-byte values, replacing a full sort with a bounded max-heap lowered mean scan time from about 947 µs to 113 µs and allocated bytes from about 668 KB to 2.65 KB per operation. The single-worker Apple M3 comparison used three 300 ms runs per implementation. Each scan still visits every key. [Benchmark methodology and raw results](docs/BENCHMARKS.md)
+
+[Download v0.1.0](https://github.com/abishekp123/emberkv/releases/tag/v0.1.0) · [Watch the Studio walkthrough](https://github.com/abishekp123/emberkv/releases/download/v0.1.0/emberkv-studio-walkthrough.mp4) · [Read the design](DESIGN.md) · [See verification evidence](docs/VERIFICATION.md)
+
+EmberKV is an educational, single-process engine for local use.
 
 ## Start locally
 
-Requirements: Go **1.27.3**, macOS or Linux, and a local filesystem. No external services, npm install, or frontend build are needed.
+Download the CLI and Studio for **macOS or Linux on arm64 or amd64**. The archive includes Studio's frontend and runs without Go, Node, or external services. [Installation and checksum verification](docs/INSTALL.md)
+
+To build from source, use Go **1.27.3** and Make on macOS or Linux with a local filesystem. The checked-in frontend build is embedded automatically.
 
 ```bash
 git clone https://github.com/abishekp123/emberkv.git
@@ -73,7 +81,7 @@ Key decisions:
 - **Sync before acknowledgment.** The map changes only after the complete append and required sync succeed.
 - **Conservative failure state.** An uncertain write, short write, sync failure, or compaction transition disables normal operations until close and reopen. A failed write may still replay; errors do not promise rollback.
 - **Explicit recovery.** A consistent incomplete final record is truncated and the repair synced. Arbitrary corruption fails with its record offset; the engine never presents a silently shortened database as healthy.
-- **Bounded prefix selection.** Scans walk the map and keep a bounded max-heap, avoiding a second index and write-maintenance overhead. [Measured comparison](docs/BENCHMARKS.md): a 20-key page over 10,000 keys improved from about 947 µs to 113 µs in this environment.
+- **Bounded prefix selection.** Scans walk the map and retain at most one page of candidates in a max-heap. This keeps selection memory proportional to page size and avoids maintaining a second index on writes.
 - **Simple concurrency.** One engine mutex; one application mutation mutex for existence checks, samples, and consistent compaction measurements. Reads return copies. Updates are last-writer-wins, with no edit-version protection.
 
 ## Go library
@@ -196,7 +204,7 @@ cd frontend && npx playwright install chromium && cd ..
 make test-e2e
 ```
 
-The suite covers corruption, every truncation boundary, injected write/sync/rename/cleanup failures, locks, binary data, copy isolation, concurrency, pagination, HTTP validation and live connections, compaction, process crashes, shutdown, and reopening. Four fuzz targets exercise headers, records, recovery, and command parsing. CI targets the actual default branch `master` (also accepts `main`) on Linux and macOS. Local checks passed; a new hosted CI run is not claimed before these commits are pushed.
+The suite covers corruption, every truncation boundary, injected write/sync/rename/cleanup failures, locks, binary data, copy isolation, concurrency, pagination, HTTP validation and live connections, compaction, process crashes, shutdown, and reopening. Four fuzz targets exercise headers, records, recovery, and command parsing. Hosted CI runs the Go and frontend checks on Ubuntu and macOS, with Chromium browser and accessibility tests on Ubuntu. [Master CI runs](https://github.com/abishekp123/emberkv/actions/workflows/ci.yml?query=branch%3Amaster) · [Verification record](docs/VERIFICATION.md)
 
 [Benchmark methodology and measured results](docs/BENCHMARKS.md) include sequential writes, updates, random reads, deletes, prefix scans, mixed workloads, recovery, and compaction. A short Apple M3 run measured 2.51 ms per durable 256-byte update, 68.3 ns per random in-memory read, 14.0 ms to reopen 10,000 256-byte values, and 13.0 ms to compact the stale fixture. These are local measurements, not production throughput promises.
 
@@ -217,4 +225,4 @@ make dev-ui            # Vite at http://127.0.0.1:5173; proxies /api to :8080
 
 All live data must fit in RAM. Startup replays the whole log. One mutex serializes reads, writes, inspection, and compaction. Prefix scans are O(N log L) in the worst case for page limit L; they do not seek through an ordered persistent index. Per-write sync limits throughput. Studio's full compaction verification uses repeated scans and can be expensive for large databases. There are no transactions, replication, SQL, encryption, authentication, Windows support, or network-filesystem guarantees. An unresponsive filesystem can delay shutdown even after HTTP connections close.
 
-See [DESIGN.md](DESIGN.md), [the demonstration walkthrough](WALKTHROUGH.md), and [verification notes](docs/VERIFICATION.md). New implementation commits use their actual author and committer timestamps; existing history is preserved.
+See [DESIGN.md](DESIGN.md), [the live demo script](WALKTHROUGH.md), and [verification notes](docs/VERIFICATION.md).

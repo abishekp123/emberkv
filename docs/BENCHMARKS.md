@@ -38,6 +38,17 @@ Same benchmark, machine, 300 ms, three repetitions. Before: collect and sort all
 
 For 10,000 keys this is about 8.3× lower mean scan time and 99.6% fewer allocated bytes. The heap's interface introduces a few more small allocations. This deliberately avoids a second index: no per-write maintenance, retained key copies, or tree implementation. Every page still visits N keys; it does not become a logarithmic seek. Small or highly selective workloads may not see the same improvement.
 
+### December 6 portfolio rerun
+
+On Apple M3, macOS 27.2.1 and Go 1.27.3, the same benchmark ran for three alternating sort/heap rounds at 300 ms per workload. The sort variant used the historical `inspect.go` in a disposable copy of the current source. The fixture and harness were identical between variants. [Full-sort source](https://github.com/abishekp123/emberkv/blob/7847caef0b4447e846d47f5a88054406bf4869ce/inspect.go)
+
+| Fixture | Full sort µs/op (three rounds) | Bounded heap µs/op (three rounds) | Median speedup | Allocated bytes/op, sort → heap |
+| --- | --- | --- | ---: | ---: |
+| 1,000 keys / page 20 | 127.7 / 171.0 / 128.8 | 72.4 / 30.0 / 30.0 | 4.3× | 37,122–37,125 → 2,648–2,649 |
+| 10,000 keys / page 20 | 1,709.4 / 4,710.6 / 1,768.8 | 348.2 / 203.6 / 201.6 | 8.7× | 667,904–668,018 → 2,648 |
+
+The 10,000-key allocation reduction repeated at 99.6%. Short-run timings varied, including a 4.71 ms sort round. The headline 8.3× refers to the original comparison above.
+
 ## Full-suite sample
 
 One short run, not a statistical comparison:

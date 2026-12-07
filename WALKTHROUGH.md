@@ -1,5 +1,7 @@
 # A five-minute EmberKV Studio walkthrough
 
+[Watch the short, captioned Studio recording](https://github.com/abishekp123/emberkv/releases/download/v0.1.0/emberkv-studio-walkthrough.mp4). It uses a local Studio instance and disposable data. The recovery scene shows the isolated incomplete-tail fixture. The separate process-kill test is covered below.
+
 Run `make dev`, keep the terminal running, and open the printed localhost URL. Use a fresh directory for a disposable demonstration:
 
 ```bash

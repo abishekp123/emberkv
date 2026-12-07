@@ -1,5 +1,24 @@
 # Verification record
 
+## Portfolio pass — December 6, 2026
+
+The starting checkout and GitHub default branch both pointed to [`cee2546`](https://github.com/abishekp123/emberkv/commit/cee25465df6402e2175a9627267f4d48b9a1e066). Its November 15 hosted CI run completed successfully with both the Ubuntu and macOS jobs passing. Ubuntu also ran Chromium and accessibility checks. [Verified baseline run](https://github.com/abishekp123/emberkv/actions/runs/43683420241) · [Current master CI](https://github.com/abishekp123/emberkv/actions/workflows/ci.yml?query=branch%3Amaster) · [Release workflow runs](https://github.com/abishekp123/emberkv/actions/workflows/release.yml)
+
+The pass ran in a clean source snapshot on Apple M3, macOS 27.2.1 arm64, Go 1.27.3, Node 26.13.1 and npm 11.20.0. The browser suite refreshed screenshots in the disposable snapshot, preserving the repository's existing captures.
+
+| Check | Observed result |
+| --- | --- |
+| `go test -count=1 -cover ./...` | 46 top-level tests and 182 subtests, plus 4 fuzz seed suites and 14 seed cases. Statement coverage was 91.3% engine, 93.5% CLI and 83.6% Studio. |
+| `go test -count=1 -race ./...` and `go vet ./...` | Passed across all three Go packages. |
+| Active fuzzing, 10 seconds per target with two workers | Header parser 639,199 executions, record round trip 801,943, recovery 1,243 and console grammar 92,916. All four passed. |
+| `make recovery-demo` and isolated process-kill test | Controlled tail repair, subsequent writes, compaction and reopen passed. The separate subprocess test passed after killing a child with acknowledged writes. |
+| Clean `npm ci`, `make test-ui`, `make build` | TypeScript and 5 Vitest tests passed, both binaries built and production frontend output matched checked-in assets byte-for-byte. |
+| `npm --prefix frontend run test:e2e` | 13 Chromium tests passed against the live Go server with a temporary database. They include keyboard, responsive layout and automated axe checks. |
+| Benchmarks | The existing suite completed, including durable writes, scans, reopen and compaction. [Methodology and results](BENCHMARKS.md) |
+| Release packaging | All four local archives passed checksum and executable-format checks. macOS arm64 also passed the extracted-binary smoke test locally. macOS amd64 and both Linux local artifacts were cross-compiled. The release workflow runs each archive's smoke test on a matching native host. [Install and release validation](INSTALL.md) |
+
+The connected browser could not attach to the local page. Repository-owned Playwright Chromium ran the browser suite and captured the captioned video against live Studio. The walkthrough's recovery fixture preserved active database statistics. [Recording and live demo steps](../WALKTHROUGH.md)
+
 Local environment: Apple M3, macOS 27.2 arm64, Go 1.27.3; Node 26.13.1 and npm 11.20.0 used for frontend development. Normal startup and `make build-go` need only Go; rebuilding the frontend requires Node 22.12+ and npm dependencies.
 
 Executed during the November 14, 2026 implementation:
@@ -55,7 +74,7 @@ The connected-browser plugin could create a tab but failed navigation internally
 
 Vite reports its default warning for the approximately 510 kB initial script (about 160 kB gzip for comparison; Go currently serves uncompressed static assets). Three other page modules load lazily. Oxlint exits successfully with advisory warnings for intentional control-byte detection, generated mixed exports, and effects that synchronize browser/server state; these warnings are not disabled.
 
-The remote default branch was confirmed as `master`. CI targets `master` and `main` on Ubuntu/macOS with frontend type/unit/build checks, committed-asset consistency, Go tests/race/vet, fuzzing, benchmark smoke checks, binaries, and recovery. Linux additionally installs Chromium and runs browser/accessibility tests. This redesign's hosted CI run is not claimed before pushing and observing it.
+CI targets `master` and `main` on Ubuntu/macOS with frontend type/unit/build checks, committed-asset consistency, Go tests/race/vet, fuzzing, benchmark smoke checks, binaries, and recovery. Linux additionally installs Chromium and runs browser/accessibility tests.
 
 No power failure, hardware fault campaign, cold-cache benchmark, or multi-client load test was performed. This frontend iteration made no engine performance changes and does not claim new benchmark results. Prior measured results remain in [BENCHMARKS.md](BENCHMARKS.md).
 
