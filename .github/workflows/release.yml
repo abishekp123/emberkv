@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags: ['v0.*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  package:
+    name: Package and smoke test (${{ matrix.goos }}/${{ matrix.goarch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, goos: darwin, goarch: arm64 }
+          - { runner: macos-15-intel, goos: darwin, goarch: amd64 }
+          - { runner: ubuntu-24.04-arm, goos: linux, goarch: arm64 }
+          - { runner: ubuntu-24.04, goos: linux, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and run the extracted binaries on a matching host
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+        run: |
+          test "$(go env GOHOSTOS)/$(go env GOHOSTARCH)" = "$TARGET_OS/$TARGET_ARCH"
+          ./scripts/package-release.sh "$TAG" "$TARGET_OS" "$TARGET_ARCH" dist
+          ./scripts/smoke-release.sh "dist/emberkv-$TAG-$TARGET_OS-$TARGET_ARCH.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emberkv-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: emberkv-*
+          path: dist
+          merge-multiple: true
+      - name: Verify checksums and publish a new prerelease
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          SERVER: ${{ github.server_url }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          archives=(
+            "emberkv-$TAG-darwin-amd64.tar.gz"
+            "emberkv-$TAG-darwin-arm64.tar.gz"
+            "emberkv-$TAG-linux-amd64.tar.gz"
+            "emberkv-$TAG-linux-arm64.tar.gz"
+          )
+          sha256sum "${archives[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          cat > "$RUNNER_TEMP/emberkv-notes.md" <<EOF
+          EmberKV is an educational key-value storage engine. Each archive includes the standalone CLI and Studio with its frontend embedded. Both executables were smoke-tested on matching GitHub-hosted macOS 15 or Ubuntu 24.04 runners.
+
+          See the [installation instructions]($SERVER/$GH_REPO/blob/$COMMIT/docs/INSTALL.md) and [release validation run]($SERVER/$GH_REPO/actions/runs/$RUN_ID).
+
+          Use Studio on loopback with a local filesystem. These pre-1.0 builds have no Apple Developer ID signature or notarization. Durability depends on the filesystem and hardware honoring sync and rename guarantees.
+          EOF
+          gh release create "$TAG" "${archives[@]}" SHA256SUMS \
+            --verify-tag --prerelease --title "EmberKV $TAG" \
+            --notes-file "$RUNNER_TEMP/emberkv-notes.md"
